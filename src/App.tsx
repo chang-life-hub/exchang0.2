@@ -1,0 +1,1415 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { BarChart3, CandlestickChart, Layers, LineChart, Wallet } from 'lucide-react';
+import {
+  INITIAL_ADMIN_USERS,
+  INITIAL_AUDIT_LOGS,
+  INITIAL_DAILY_REVENUE,
+  INITIAL_PLAN_ORDERS,
+  INITIAL_TREASURY_TXS,
+} from './data/adminData';
+import {
+  INITIAL_ASSETS,
+  MEMBERSHIP_PLANS,
+  STAKING_VAULTS,
+  fetchLiveSpotMarkets,
+} from './data/marketEngine';
+import {
+  ActiveStake,
+  AdminAuditLog,
+  AdminUser,
+  AuthUserProfile,
+  FuturesOrder,
+  FuturesPosition,
+  HoldingsMap,
+  MarketAsset,
+  MembershipPlan,
+  NavTab,
+  PlanOrder,
+  PlatformControls,
+  StakingVault,
+  TradeHistoryEntry,
+  TreasuryTx,
+} from './types/crypto';
+import { MarketsOverview } from './components/MarketsOverview';
+import { FuturesTerminal } from './components/FuturesTerminal';
+import { AnalyticsCharts } from './components/AnalyticsCharts';
+import { PlansAndYield } from './components/PlansAndYield';
+import { PortfolioView } from './components/PortfolioView';
+import { AdminPanel } from './components/AdminPanel';
+import { AdminLoginPage } from './components/AdminLoginPage';
+import { AuthModal } from './components/AuthModal';
+import { LegalDocKey, LegalModal } from './components/LegalModal';
+
+const BRAND_LOGO_URL = '/assets/aistudio/Metallic_C_E_Logo_with_Golden_Swoosh__1__ddbe6545.png';
+
+export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  const [activeTab, setActiveTab] = useState<Exclude<NavTab, 'admin'>>('markets');
+  const [assets, setAssets] = useState<MarketAsset[]>(INITIAL_ASSETS);
+  const [plans, setPlans] = useState<MembershipPlan[]>(MEMBERSHIP_PLANS);
+  const [vaults, setVaults] = useState<StakingVault[]>(STAKING_VAULTS);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('BTC');
+  const [watchlist, setWatchlist] = useState<string[]>(['BTC', 'ETH', 'SOL']);
+  const [activePlanId, setActivePlanId] = useState<MembershipPlan['id']>('starter');
+  const [walletConnected, setWalletConnected] = useState<boolean>(false);
+  const [isDark, setIsDark] = useState<boolean>(true);
+
+  // User Auth & Subscription State (in-memory only, never localStorage)
+  const [userToken, setUserToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
+  const [userOrders, setUserOrders] = useState<PlanOrder[]>([]);
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | 'account'>('signup');
+  const [authContextMsg, setAuthContextMsg] = useState<string | null>(null);
+  const [legalModalOpen, setLegalModalOpen] = useState<boolean>(false);
+  const [legalDoc, setLegalDoc] = useState<LegalDocKey>('terms');
+
+  // Admin Auth & Console State (in-memory only, never localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string>('');
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>(INITIAL_ADMIN_USERS);
+  const [planOrders, setPlanOrders] = useState<PlanOrder[]>(INITIAL_PLAN_ORDERS);
+  const [treasuryTxs, setTreasuryTxs] = useState<TreasuryTx[]>(INITIAL_TREASURY_TXS);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>(INITIAL_AUDIT_LOGS);
+  const [platformControls, setPlatformControls] = useState<PlatformControls>({
+    spotMatching: true,
+    futuresMatching: true,
+    withdrawalsEnabled: true,
+    maintenanceBanner: false,
+  });
+
+  const [holdings, setHoldings] = useState<HoldingsMap>({
+    USDT: 24500,
+    USDC: 5000,
+    BTC: 0.145,
+    ETH: 2.8,
+    SOL: 42,
+    LINK: 120,
+  });
+
+  const [positions, setPositions] = useState<FuturesPosition[]>([
+    {
+      id: 'pos-seed-1',
+      symbol: 'BTC',
+      side: 'long',
+      sizeAsset: 0.25,
+      entryPrice: 94850,
+      leverage: 10,
+      margin: 2371.25,
+      liquidationPrice: 85839.25,
+      openedAt: 'Today 11:20',
+    },
+    {
+      id: 'pos-seed-2',
+      symbol: 'ETH',
+      side: 'long',
+      sizeAsset: 3.5,
+      entryPrice: 3610,
+      leverage: 5,
+      margin: 2527,
+      liquidationPrice: 2906.05,
+      openedAt: 'Today 13:45',
+    },
+  ]);
+
+  const [openOrders, setOpenOrders] = useState<FuturesOrder[]>([
+    {
+      id: 'ord-seed-1',
+      symbol: 'SOL',
+      side: 'long',
+      type: 'limit',
+      limitPrice: 228.5,
+      sizeAsset: 20,
+      leverage: 5,
+      margin: 914,
+      status: 'open',
+      createdAt: 'Today 14:12',
+    },
+  ]);
+
+  const [activeStakes, setActiveStakes] = useState<ActiveStake[]>([
+    {
+      id: 'stake-seed-1',
+      vaultId: 'vault-usdc',
+      symbol: 'USDC',
+      amount: 4000,
+      apy: 9.4,
+      lockTerm: '90 Days',
+      startedAt: 'Nov 18',
+    },
+  ]);
+
+  const [history, setHistory] = useState<TradeHistoryEntry[]>([
+    {
+      id: 'hist-1',
+      symbol: 'BTC-PERP',
+      action: 'Opened Long 10x',
+      side: 'long',
+      price: 94850,
+      amountLabel: '0.2500 BTC',
+      timestamp: 'Today 11:20',
+    },
+    {
+      id: 'hist-2',
+      symbol: 'ETH-PERP',
+      action: 'Opened Long 5x',
+      side: 'long',
+      price: 3610,
+      amountLabel: '3.5000 ETH',
+      timestamp: 'Today 13:45',
+    },
+  ]);
+
+  // Browser URL routing helper
+  const navigateTo = useCallback(
+    (targetPath: string, tab?: Exclude<NavTab, 'admin'>) => {
+      if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+      setPathname(targetPath);
+      if (tab) {
+        setActiveTab(tab);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Sync HTML class with dark mode toggle
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [isDark]);
+
+  // Hydrate public plans, vaults, and circuit-breaker state from server
+  const syncPublicConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/public/config');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        plans?: MembershipPlan[];
+        vaults?: StakingVault[];
+        platformControls?: PlatformControls;
+      };
+      if (data.plans) setPlans(data.plans);
+      if (data.vaults) setVaults(data.vaults);
+      if (data.platformControls) setPlatformControls(data.platformControls);
+    } catch {
+      // Fall back gracefully to initial config
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncPublicConfig();
+  }, [syncPublicConfig, pathname]);
+
+  // Hydrate authenticated Admin state whenever entering /admin with a valid token
+  const fetchAdminState = useCallback(async (token: string) => {
+    try {
+      const res = await fetch('/api/admin/state', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        setAdminToken(null);
+        setAdminEmail('');
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        users?: AdminUser[];
+        planOrders?: PlanOrder[];
+        treasuryTxs?: TreasuryTx[];
+        auditLogs?: AdminAuditLog[];
+        plans?: MembershipPlan[];
+        vaults?: StakingVault[];
+        platformControls?: PlatformControls;
+      };
+      if (data.users) setAdminUsers(data.users);
+      if (data.planOrders) setPlanOrders(data.planOrders);
+      if (data.treasuryTxs) setTreasuryTxs(data.treasuryTxs);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+      if (data.plans) setPlans(data.plans);
+      if (data.vaults) setVaults(data.vaults);
+      if (data.platformControls) setPlatformControls(data.platformControls);
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pathname.startsWith('/admin') && adminToken) {
+      void fetchAdminState(adminToken);
+    }
+  }, [pathname, adminToken, fetchAdminState]);
+
+  // Live CoinGecko spot hydration on mount + subtle realistic market ticks
+  useEffect(() => {
+    let active = true;
+    fetchLiveSpotMarkets(INITIAL_ASSETS).then((hydrated) => {
+      if (active && hydrated) {
+        setAssets(hydrated);
+      }
+    });
+
+    const interval = setInterval(() => {
+      setAssets((prev) =>
+        prev.map((asset, idx) => {
+          const drift =
+            (Math.sin(Date.now() / 3200 + idx * 1.7) + (Math.random() - 0.5)) * 0.0009;
+          const nextPrice = Math.max(0.0001, asset.price * (1 + drift));
+          const nextSpark = [...asset.sparkline.slice(1), nextPrice];
+          return {
+            ...asset,
+            price: nextPrice,
+            high24h: Math.max(asset.high24h, nextPrice),
+            low24h: Math.min(asset.low24h, nextPrice),
+            sparkline: nextSpark,
+          };
+        })
+      );
+    }, 2800);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  const activePlan = useMemo(
+    () => plans.find((p) => p.id === activePlanId) ?? plans[0],
+    [plans, activePlanId]
+  );
+
+  const nowStamp = () =>
+    new Date().toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+  const appendAuditLog = useCallback(
+    (
+      module: AdminAuditLog['module'],
+      action: string,
+      target: string,
+      severity: AdminAuditLog['severity'] = 'info'
+    ) => {
+      setAuditLogs((prev) => [
+        {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          actor: adminEmail || 'Admin Operator',
+          module,
+          action,
+          target,
+          severity,
+          timestamp: `Today ${nowStamp()}`,
+        },
+        ...prev,
+      ]);
+      if (adminToken) {
+        void fetch('/api/admin/audit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ module, action, target, severity }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { auditLogs?: AdminAuditLog[] } | null) => {
+            if (d?.auditLogs) setAuditLogs(d.auditLogs);
+          })
+          .catch(() => {});
+      }
+    },
+    [adminEmail, adminToken]
+  );
+
+  const handleToggleWatchlist = (symbol: string) => {
+    setWatchlist((prev) =>
+      prev.includes(symbol) ? prev.filter((s) => s !== symbol) : [...prev, symbol]
+    );
+  };
+
+  const handleTradeAsset = (symbol: string) => {
+    setSelectedSymbol(symbol);
+    setActiveTab('futures');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePlaceOrder = (payload: {
+    symbol: string;
+    side: 'long' | 'short';
+    type: 'market' | 'limit';
+    limitPrice: number;
+    sizeAsset: number;
+    leverage: number;
+    margin: number;
+    takeProfit?: number;
+    stopLoss?: number;
+  }) => {
+    if (!platformControls.futuresMatching) return;
+    const avail = holdings['USDT'] ?? 0;
+    if (payload.margin > avail || payload.margin <= 0) return;
+
+    setHoldings((prev) => ({
+      ...prev,
+      USDT: Math.max(0, (prev['USDT'] ?? 0) - payload.margin),
+    }));
+
+    const maint = 0.005;
+    const liq =
+      payload.side === 'long'
+        ? Math.max(0, payload.limitPrice * (1 - 1 / payload.leverage + maint))
+        : payload.limitPrice * (1 + 1 / payload.leverage - maint);
+
+    if (payload.type === 'market') {
+      const newPos: FuturesPosition = {
+        id: `pos-${Date.now()}`,
+        symbol: payload.symbol,
+        side: payload.side,
+        sizeAsset: payload.sizeAsset,
+        entryPrice: payload.limitPrice,
+        leverage: payload.leverage,
+        margin: payload.margin,
+        liquidationPrice: liq,
+        takeProfit: payload.takeProfit,
+        stopLoss: payload.stopLoss,
+        openedAt: nowStamp(),
+      };
+      setPositions((prev) => [newPos, ...prev]);
+      setHistory((prev) => [
+        {
+          id: `hist-${Date.now()}`,
+          symbol: `${payload.symbol}-PERP`,
+          action: `Opened ${payload.side.toUpperCase()} ${payload.leverage}x`,
+          side: payload.side,
+          price: payload.limitPrice,
+          amountLabel: `${payload.sizeAsset.toFixed(4)} ${payload.symbol}`,
+          timestamp: nowStamp(),
+        },
+        ...prev,
+      ]);
+    } else {
+      const newOrd: FuturesOrder = {
+        id: `ord-${Date.now()}`,
+        symbol: payload.symbol,
+        side: payload.side,
+        type: 'limit',
+        limitPrice: payload.limitPrice,
+        sizeAsset: payload.sizeAsset,
+        leverage: payload.leverage,
+        margin: payload.margin,
+        status: 'open',
+        createdAt: nowStamp(),
+      };
+      setOpenOrders((prev) => [newOrd, ...prev]);
+    }
+  };
+
+  const handleClosePosition = (positionId: string, byAdmin = false) => {
+    const pos = positions.find((p) => p.id === positionId);
+    if (!pos) return;
+    const mark = assets.find((a) => a.symbol === pos.symbol)?.price ?? pos.entryPrice;
+    const pnl =
+      pos.side === 'long'
+        ? (mark - pos.entryPrice) * pos.sizeAsset
+        : (pos.entryPrice - mark) * pos.sizeAsset;
+    const returned = Math.max(0, pos.margin + pnl);
+
+    setPositions((prev) => prev.filter((p) => p.id !== positionId));
+    setHoldings((prev) => ({
+      ...prev,
+      USDT: (prev['USDT'] ?? 0) + returned,
+    }));
+    setHistory((prev) => [
+      {
+        id: `hist-${Date.now()}`,
+        symbol: `${pos.symbol}-PERP`,
+        action: `${byAdmin ? 'Risk Closed' : 'Closed'} ${pos.side.toUpperCase()} ${pos.leverage}x`,
+        side: pos.side,
+        price: mark,
+        amountLabel: `${pos.sizeAsset.toFixed(4)} ${pos.symbol}`,
+        realizedPnl: pnl,
+        timestamp: nowStamp(),
+      },
+      ...prev,
+    ]);
+    if (byAdmin) {
+      appendAuditLog(
+        'Markets',
+        `Force-settled ${pos.side.toUpperCase()} ${pos.leverage}x position at ${mark.toFixed(2)}`,
+        `${pos.symbol}-PERP`,
+        'warning'
+      );
+    }
+  };
+
+  const handleCancelOrder = (orderId: string) => {
+    const ord = openOrders.find((o) => o.id === orderId);
+    if (!ord) return;
+    setOpenOrders((prev) => prev.filter((o) => o.id !== orderId));
+    setHoldings((prev) => ({
+      ...prev,
+      USDT: (prev['USDT'] ?? 0) + ord.margin,
+    }));
+  };
+
+  const handleFillOrderNow = (orderId: string) => {
+    const ord = openOrders.find((o) => o.id === orderId);
+    if (!ord) return;
+    const mark = assets.find((a) => a.symbol === ord.symbol)?.price ?? ord.limitPrice;
+    const maint = 0.005;
+    const liq =
+      ord.side === 'long'
+        ? Math.max(0, mark * (1 - 1 / ord.leverage + maint))
+        : mark * (1 + 1 / ord.leverage - maint);
+
+    setOpenOrders((prev) => prev.filter((o) => o.id !== orderId));
+    setPositions((prev) => [
+      {
+        id: `pos-${Date.now()}`,
+        symbol: ord.symbol,
+        side: ord.side,
+        sizeAsset: (ord.margin * ord.leverage) / mark,
+        entryPrice: mark,
+        leverage: ord.leverage,
+        margin: ord.margin,
+        liquidationPrice: liq,
+        openedAt: nowStamp(),
+      },
+      ...prev,
+    ]);
+    setHistory((prev) => [
+      {
+        id: `hist-${Date.now()}`,
+        symbol: `${ord.symbol}-PERP`,
+        action: `Filled ${ord.side.toUpperCase()} ${ord.leverage}x`,
+        side: ord.side,
+        price: mark,
+        amountLabel: `${ord.sizeAsset.toFixed(4)} ${ord.symbol}`,
+        timestamp: nowStamp(),
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleStakeVault = (payload: {
+    vaultId: string;
+    symbol: string;
+    amount: number;
+    apy: number;
+    lockTerm: 'Flexible' | '30 Days' | '90 Days';
+  }) => {
+    const bal = holdings[payload.symbol] ?? 0;
+    if (payload.amount > bal || payload.amount <= 0) return;
+    setHoldings((prev) => ({
+      ...prev,
+      [payload.symbol]: Math.max(0, (prev[payload.symbol] ?? 0) - payload.amount),
+    }));
+    setActiveStakes((prev) => [
+      {
+        id: `stake-${Date.now()}`,
+        vaultId: payload.vaultId,
+        symbol: payload.symbol,
+        amount: payload.amount,
+        apy: payload.apy,
+        lockTerm: payload.lockTerm,
+        startedAt: 'Today',
+      },
+      ...prev,
+    ]);
+    setHistory((prev) => [
+      {
+        id: `hist-${Date.now()}`,
+        symbol: payload.symbol,
+        action: `Staked (${payload.lockTerm})`,
+        side: 'stake',
+        price:
+          payload.symbol === 'USDC'
+            ? 1
+            : assets.find((a) => a.symbol === payload.symbol)?.price ?? 1,
+        amountLabel: `${payload.amount} ${payload.symbol}`,
+        timestamp: nowStamp(),
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleUnstake = (stakeId: string) => {
+    const st = activeStakes.find((s) => s.id === stakeId);
+    if (!st) return;
+    setActiveStakes((prev) => prev.filter((s) => s.id !== stakeId));
+    setHoldings((prev) => ({
+      ...prev,
+      [st.symbol]: (prev[st.symbol] ?? 0) + st.amount,
+    }));
+  };
+
+  const handleExecuteSwap = (fromSym: string, toSym: string, amountFrom: number) => {
+    if (!platformControls.spotMatching) return;
+    const priceOf = (s: string) =>
+      s === 'USDT' || s === 'USDC' ? 1 : assets.find((a) => a.symbol === s)?.price ?? 0;
+    const pFrom = priceOf(fromSym);
+    const pTo = priceOf(toSym);
+    if (pTo <= 0 || amountFrom <= 0) return;
+    const bal = holdings[fromSym] ?? 0;
+    if (amountFrom > bal) return;
+
+    const amountTo = ((amountFrom * pFrom) / pTo) * 0.9995;
+    setHoldings((prev) => ({
+      ...prev,
+      [fromSym]: Math.max(0, (prev[fromSym] ?? 0) - amountFrom),
+      [toSym]: (prev[toSym] ?? 0) + amountTo,
+    }));
+    setHistory((prev) => [
+      {
+        id: `hist-${Date.now()}`,
+        symbol: `${fromSym}/${toSym}`,
+        action: `Converted ${fromSym} → ${toSym}`,
+        side: 'swap',
+        price: pFrom,
+        amountLabel: `${amountTo.toFixed(4)} ${toSym}`,
+        timestamp: nowStamp(),
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleDepositPaperUsdt = (amount: number) => {
+    setHoldings((prev) => ({
+      ...prev,
+      USDT: (prev['USDT'] ?? 0) + amount,
+    }));
+  };
+
+  // Real User Plan Purchase (backed by /api/plans/purchase)
+  const handlePurchasePlan = async (payload: {
+    planId: MembershipPlan['id'];
+    amountUsd: number;
+    horizonDays: number;
+    paymentMethod: PlanOrder['paymentMethod'];
+    txReference: string;
+  }): Promise<{ ok: boolean; message: string }> => {
+    if (!userToken) {
+      setAuthContextMsg('Please sign up or sign in to submit a plan subscription.');
+      setAuthModalMode('signup');
+      setAuthModalOpen(true);
+      return { ok: false, message: 'Account sign-in required.' };
+    }
+    try {
+      const res = await fetch('/api/plans/purchase', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        order?: PlanOrder;
+        user?: AuthUserProfile;
+        error?: string;
+      };
+      if (!res.ok || !data.order) {
+        return { ok: false, message: data.error || 'Plan purchase failed.' };
+      }
+      setUserOrders((prev) => [data.order!, ...prev]);
+      if (data.user) {
+        setCurrentUser(data.user);
+        setActivePlanId(data.user.planId);
+      }
+      return {
+        ok: true,
+        message:
+          data.order.status === 'active'
+            ? `${data.order.planName} ($${data.order.amountUsd.toLocaleString('en-US')}) activated immediately from your USDT balance.`
+            : `Order ${data.order.id} submitted for ${data.order.planName} ($${data.order.amountUsd.toLocaleString('en-US')}). Pending Admin verification.`,
+      };
+    } catch {
+      return { ok: false, message: 'Network error while submitting plan order.' };
+    }
+  };
+
+  // Admin API-backed Operations Handlers
+  const handleUpdateAssetConfig = (
+    symbol: string,
+    patch: Partial<Pick<MarketAsset, 'maxLeverage' | 'fundingRate' | 'marketStatus'>>
+  ) => {
+    setAssets((prev) =>
+      prev.map((a) => (a.symbol === symbol ? { ...a, ...patch } : a))
+    );
+    const details = Object.entries(patch)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    appendAuditLog(
+      'Markets',
+      `Updated contract risk parameters (${details})`,
+      `${symbol}-PERP`,
+      patch.marketStatus === 'halted' ? 'critical' : 'info'
+    );
+  };
+
+  const handleUpdatePlan = async (
+    planId: MembershipPlan['id'],
+    patch: Partial<MembershipPlan>
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/plans/${planId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        plans?: MembershipPlan[];
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.plans) setPlans(data.plans);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleUpdateVault = async (vaultId: string, patch: Partial<StakingVault>) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/vaults/${vaultId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        vaults?: StakingVault[];
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.vaults) setVaults(data.vaults);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleUpdateUser = async (
+    userId: string,
+    patch: Partial<AdminUser>,
+    logAction: string
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/users/${userId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ ...patch, logAction }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        user?: AdminUser;
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.user) {
+        setAdminUsers((prev) =>
+          prev.map((u) => (u.id === userId ? data.user! : u))
+        );
+        if (currentUser && currentUser.id === userId) {
+          setCurrentUser({
+            id: data.user.id,
+            uid: data.user.uid,
+            name: data.user.name,
+            email: data.user.email,
+            phone: data.user.phone,
+            country: data.user.country,
+            planId: data.user.planId,
+            kycStatus: data.user.kycStatus,
+            accountStatus: data.user.accountStatus,
+            usdtBalance: data.user.usdtBalance,
+            joinedAt: data.user.joinedAt,
+          });
+        }
+      }
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleDeleteUser = async (userId: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/users/${userId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { auditLogs?: AdminAuditLog[] };
+      setAdminUsers((prev) => prev.filter((u) => u.id !== userId));
+      if (currentUser && currentUser.id === userId) {
+        setCurrentUser(null);
+        setUserToken(null);
+        setUserOrders([]);
+      }
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleProcessPlanOrder = async (
+    orderId: string,
+    decision: 'active' | 'rejected'
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/plan-orders/${orderId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        order?: PlanOrder;
+        users?: AdminUser[];
+        treasuryTxs?: TreasuryTx[];
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.order) {
+        setPlanOrders((prev) =>
+          prev.map((o) => (o.id === orderId ? data.order! : o))
+        );
+        setUserOrders((prev) =>
+          prev.map((o) => (o.id === orderId ? data.order! : o))
+        );
+      }
+      if (data.users) setAdminUsers(data.users);
+      if (data.treasuryTxs) setTreasuryTxs(data.treasuryTxs);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleProcessTreasuryTx = async (
+    txId: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/treasury/${txId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        tx?: TreasuryTx;
+        users?: AdminUser[];
+        planOrders?: PlanOrder[];
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.tx) {
+        setTreasuryTxs((prev) =>
+          prev.map((t) => (t.id === txId ? data.tx! : t))
+        );
+      }
+      if (data.users) setAdminUsers(data.users);
+      if (data.planOrders) setPlanOrders(data.planOrders);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  const handleTogglePlatformControl = async (key: keyof PlatformControls) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch('/api/admin/controls', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ key }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        platformControls?: PlatformControls;
+        auditLogs?: AdminAuditLog[];
+      };
+      if (data.platformControls) setPlatformControls(data.platformControls);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      // Ignore network error
+    }
+  };
+
+  // ==================== /admin ROUTE ====================
+  if (pathname.startsWith('/admin')) {
+    if (!adminToken) {
+      return (
+        <AdminLoginPage
+          onSuccess={(token, email) => {
+            setAdminToken(token);
+            setAdminEmail(email);
+          }}
+          onBackToExchange={() => navigateTo('/', 'markets')}
+        />
+      );
+    }
+
+    return (
+      <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-[#1E2329] dark:bg-[#0B0E11] dark:text-[#EAECEF]">
+        <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+          <AdminPanel
+            assets={assets}
+            onUpdateAssetConfig={handleUpdateAssetConfig}
+            plans={plans}
+            onUpdatePlan={handleUpdatePlan}
+            vaults={vaults}
+            onUpdateVault={handleUpdateVault}
+            positions={positions}
+            onForceClosePosition={(id) => handleClosePosition(id, true)}
+            users={adminUsers}
+            onUpdateUser={handleUpdateUser}
+            onDeleteUser={handleDeleteUser}
+            planOrders={planOrders}
+            onProcessPlanOrder={handleProcessPlanOrder}
+            treasuryTxs={treasuryTxs}
+            onProcessTreasuryTx={handleProcessTreasuryTx}
+            auditLogs={auditLogs}
+            platformControls={platformControls}
+            onTogglePlatformControl={handleTogglePlatformControl}
+            revenueSeries={INITIAL_DAILY_REVENUE}
+            deskUsdtBalance={holdings['USDT'] ?? 0}
+            adminEmail={adminEmail}
+            onAdminLogout={() => {
+              setAdminToken(null);
+              setAdminEmail('');
+            }}
+            onBackToExchange={() => navigateTo('/', 'markets')}
+          />
+        </main>
+      </div>
+    );
+  }
+
+  // ==================== PUBLIC EXCHANGE (/) ====================
+  const navItems: {
+    id: Exclude<NavTab, 'admin'>;
+    label: string;
+    icon: typeof BarChart3;
+  }[] = [
+    { id: 'markets', label: 'Markets', icon: BarChart3 },
+    { id: 'futures', label: 'Futures', icon: CandlestickChart },
+    { id: 'charts', label: 'Charts', icon: LineChart },
+    { id: 'plans', label: 'Plans', icon: Layers },
+    { id: 'portfolio', label: 'Portfolio', icon: Wallet },
+  ];
+
+  const handleSelectPublicTab = (tab: Exclude<NavTab, 'admin'>) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const zone3Label = currentUser
+    ? currentUser.name.split(' ')[0]
+    : walletConnected
+    ? '0x71C9...89A4'
+    : 'Sign Up / Account';
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-[#1E2329] dark:bg-[#0B0E11] dark:text-[#EAECEF]">
+      {/* Strict 3-Zone Top Bar Contract (single row on all screen sizes) */}
+      <header className="relative md:sticky md:top-0 z-40 bg-white/95 dark:bg-[#181A20]/95 backdrop-blur-md border-b border-slate-200 dark:border-[#2B3139]">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-4 md:gap-8">
+          {/* Zone 1: Brand Emblem + Wordmark */}
+          <button
+            type="button"
+            onClick={() => navigateTo('/', 'markets')}
+            className="font-display text-xl font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer min-h-[40px] flex items-center gap-2.5"
+          >
+            <img
+              src={BRAND_LOGO_URL}
+              alt="CryptoHub emblem"
+              referrerPolicy="no-referrer"
+              className="w-9 h-9 object-contain shrink-0 drop-shadow-sm"
+            />
+            <span>
+              <span className="text-[#F0B90B]">Crypto</span>Hub
+            </span>
+          </button>
+
+          {/* Zone 2: Concise single-line text nav links (5 links) */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectPublicTab(item.id)}
+                  className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 cursor-pointer ${
+                    active
+                      ? 'text-slate-900 dark:text-[#F0B90B] border-[#F0B90B] font-semibold'
+                      : 'text-slate-600 dark:text-[#848E9C] border-transparent hover:text-slate-900 dark:hover:text-[#EAECEF]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: 1 primary action */}
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthContextMsg(null);
+                setAuthModalMode(currentUser ? 'account' : 'signup');
+                setAuthModalOpen(true);
+              }}
+              className="px-3.5 sm:px-4 min-h-[40px] rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer max-w-[160px] truncate"
+            >
+              {zone3Label}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {platformControls.maintenanceBanner && (
+        <div className="bg-[#F0B90B] text-[#0B0E11] px-4 py-2 text-center text-xs font-semibold">
+          Scheduled Custody & Matching Engine Maintenance Window Active — Some outbound settlements may queue.
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-3 sm:pt-4">
+        {activeTab === 'markets' && (
+          <MarketsOverview
+            assets={assets}
+            watchlist={watchlist}
+            onToggleWatchlist={handleToggleWatchlist}
+            onTradeAsset={handleTradeAsset}
+            onGoToPlans={() => setActiveTab('plans')}
+            onGoToCharts={() => setActiveTab('charts')}
+          />
+        )}
+
+        {activeTab === 'futures' && (
+          <FuturesTerminal
+            assets={assets}
+            selectedSymbol={selectedSymbol}
+            onSelectSymbol={setSelectedSymbol}
+            availableUsdt={holdings['USDT'] ?? 0}
+            activePlan={activePlan}
+            positions={positions}
+            openOrders={openOrders}
+            history={history}
+            onPlaceOrder={handlePlaceOrder}
+            onClosePosition={(id) => handleClosePosition(id, false)}
+            onCancelOrder={handleCancelOrder}
+            onFillOrderNow={handleFillOrderNow}
+            futuresMatchingEnabled={platformControls.futuresMatching}
+          />
+        )}
+
+        {activeTab === 'charts' && (
+          <AnalyticsCharts assets={assets} onTradeAsset={handleTradeAsset} />
+        )}
+
+        {activeTab === 'plans' && (
+          <PlansAndYield
+            activePlanId={activePlanId}
+            onSelectPlan={setActivePlanId}
+            assets={assets}
+            holdings={holdings}
+            plans={plans}
+            vaults={vaults}
+            currentUser={currentUser}
+            userOrders={userOrders}
+            onRequireSignupForPlan={(msg) => {
+              setAuthContextMsg(msg);
+              setAuthModalMode('signup');
+              setAuthModalOpen(true);
+            }}
+            onPurchasePlan={handlePurchasePlan}
+            onStakeVault={handleStakeVault}
+          />
+        )}
+
+        {activeTab === 'portfolio' && (
+          <PortfolioView
+            assets={assets}
+            holdings={holdings}
+            positions={positions}
+            activeStakes={activeStakes}
+            history={history}
+            onExecuteSwap={handleExecuteSwap}
+            onUnstake={handleUnstake}
+            onTradeAsset={handleTradeAsset}
+          />
+        )}
+      </main>
+
+      {/* Professional Institutional Exchange Footer */}
+      <footer className="mt-10 border-t border-slate-200 dark:border-[#2B3139] bg-white dark:bg-[#181A20] pb-20 md:pb-0">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-10 pb-8">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-10">
+            {/* Brand & Custody Overview */}
+            <div className="lg:col-span-4 space-y-4">
+              <button
+                type="button"
+                onClick={() => navigateTo('/', 'markets')}
+                className="inline-flex items-center gap-2.5 font-display text-xl font-extrabold tracking-tight text-slate-900 dark:text-white cursor-pointer"
+              >
+                <img
+                  src={BRAND_LOGO_URL}
+                  alt="CryptoHub emblem"
+                  referrerPolicy="no-referrer"
+                  className="w-10 h-10 object-contain shrink-0 drop-shadow-sm"
+                />
+                <span>
+                  <span className="text-[#F0B90B]">Crypto</span>Hub
+                </span>
+              </button>
+              <p className="text-xs sm:text-[13px] text-slate-600 dark:text-[#848E9C] leading-relaxed max-w-sm">
+                Global multi-asset cryptocurrency exchange, perpetual futures execution terminal, and structured daily allocation plans built for active and institutional portfolios.
+              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-[#848E9C]">
+                <span className="font-mono text-slate-800 dark:text-slate-200">
+                  support@cryptohub.exchange
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>24/7 Institutional Desk</span>
+              </div>
+            </div>
+
+            {/* Exchange Products */}
+            <div className="lg:col-span-2 space-y-3">
+              <h3 className="font-display text-xs font-bold tracking-wide text-slate-900 dark:text-white">
+                Products
+              </h3>
+              <ul className="space-y-2 text-xs text-slate-600 dark:text-[#848E9C]">
+                {navItems.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPublicTab(item.id)}
+                      className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                    >
+                      {item.label === 'Markets'
+                        ? 'Spot Markets'
+                        : item.label === 'Futures'
+                        ? 'Perpetual Futures'
+                        : item.label === 'Charts'
+                        ? 'Market Analytics'
+                        : item.label === 'Plans'
+                        ? 'Allocation Plans'
+                        : 'Portfolio & Swap'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {/* Platform & Services */}
+            <div className="lg:col-span-3 space-y-3">
+              <h3 className="font-display text-xs font-bold tracking-wide text-slate-900 dark:text-white">
+                Services & Desk
+              </h3>
+              <ul className="space-y-2 text-xs text-slate-600 dark:text-[#848E9C]">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthContextMsg(null);
+                      setAuthModalMode(currentUser ? 'account' : 'signup');
+                      setAuthModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    {currentUser ? 'Account & Deposit Proof' : 'Register / Client Sign In'}
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('fees');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Trading Fee Schedule
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPublicTab('plans')}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Staking & Yield Vaults
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPublicTab('futures')}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Margin & PnL Calculator
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('/admin')}
+                    className="text-amber-600 dark:text-[#F0B90B] hover:underline font-semibold transition-colors cursor-pointer py-0.5"
+                  >
+                    Operations Admin Portal
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            {/* Legal & Compliance */}
+            <div className="lg:col-span-3 space-y-3">
+              <h3 className="font-display text-xs font-bold tracking-wide text-slate-900 dark:text-white">
+                Legal & Compliance
+              </h3>
+              <ul className="space-y-2 text-xs text-slate-600 dark:text-[#848E9C]">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('terms');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Terms of Service
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('privacy');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Privacy Policy
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('risk');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Risk Disclosure
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('aml');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    AML & KYC Standards
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalDoc('cookies');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
+                  >
+                    Cookie Preferences
+                  </button>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          {/* Risk Notice & Copyright Bar */}
+          <div className="mt-8 pt-6 border-t border-slate-200 dark:border-[#2B3139] space-y-4">
+            <p className="text-[11px] text-slate-500 dark:text-[#848E9C] leading-relaxed">
+              Risk Warning: Digital asset prices are volatile and leveraged perpetual contracts carry a substantial risk of rapid capital loss. Evaluate your investment objectives, experience level, and risk tolerance before allocating capital or opening leveraged positions.
+            </p>
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-[#848E9C]">
+              <span>© 2026 CryptoHub Exchange. All rights reserved.</span>
+              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLegalDoc('terms');
+                    setLegalModalOpen(true);
+                  }}
+                  className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer py-1"
+                >
+                  Terms
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLegalDoc('privacy');
+                    setLegalModalOpen(true);
+                  }}
+                  className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer py-1"
+                >
+                  Privacy
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLegalDoc('risk');
+                    setLegalModalOpen(true);
+                  }}
+                  className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer py-1"
+                >
+                  Risk Disclosure
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLegalDoc('cookies');
+                    setLegalModalOpen(true);
+                  }}
+                  className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer py-1"
+                >
+                  Cookies
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('/admin')}
+                  className="text-amber-600 dark:text-[#F0B90B] hover:underline font-semibold cursor-pointer py-1"
+                >
+                  Admin
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Fixed Thumb-Zone Mobile Bottom Tab Bar (< md screens, <= 8% viewport height) */}
+      <nav
+        aria-label="Primary Mobile Navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#181A20]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#2B3139] pb-safe"
+      >
+        <div className="grid grid-cols-5 items-center h-14">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectPublicTab(item.id)}
+                className={`flex flex-col items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+                  active
+                    ? 'text-amber-600 dark:text-[#F0B90B]'
+                    : 'text-slate-500 dark:text-[#848E9C] hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={active ? 2.25 : 1.75} />
+                <span className={`text-[10px] mt-0.5 leading-none whitespace-nowrap ${active ? 'font-bold' : 'font-medium'}`}>
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setAuthModalOpen(false)}
+        user={currentUser}
+        userToken={userToken}
+        userOrders={userOrders}
+        onAuthSuccess={(token, user, orders) => {
+          setUserToken(token);
+          setCurrentUser(user);
+          setUserOrders(orders);
+          setActivePlanId(user.planId);
+          setAuthContextMsg(null);
+        }}
+        onUserUpdated={(user) => {
+          setCurrentUser(user);
+          setActivePlanId(user.planId);
+        }}
+        onLogout={() => {
+          setUserToken(null);
+          setCurrentUser(null);
+          setUserOrders([]);
+        }}
+        walletConnected={walletConnected}
+        onToggleWallet={() => setWalletConnected((v) => !v)}
+        usdtBalance={holdings['USDT'] ?? 0}
+        btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
+        onDepositPaperUsdt={handleDepositPaperUsdt}
+        activePlan={activePlan}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
+        pendingContextMessage={authContextMsg}
+      />
+
+      <LegalModal
+        open={legalModalOpen}
+        activeDoc={legalDoc}
+        onSelectDoc={setLegalDoc}
+        onClose={() => setLegalModalOpen(false)}
+      />
+    </div>
+  );
+}

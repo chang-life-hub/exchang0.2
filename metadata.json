@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel",
+  "description": "Institutional cryptocurrency markets, perpetual futures terminal, interactive market graphs, and yield plans.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
