@@ -10,6 +10,7 @@ import {
   Layers,
   Lock,
   LogOut,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sliders,
@@ -60,6 +61,9 @@ interface AdminPanelProps {
   revenueSeries: DailyRevenuePoint[];
   deskUsdtBalance: number;
   adminEmail?: string;
+  adminError?: string | null;
+  onClearAdminError?: () => void;
+  onRefreshAdminState?: () => void;
   onAdminLogout?: () => void;
   onBackToExchange?: () => void;
 }
@@ -86,6 +90,9 @@ export function AdminPanel({
   revenueSeries,
   deskUsdtBalance,
   adminEmail,
+  adminError,
+  onClearAdminError,
+  onRefreshAdminState,
   onAdminLogout,
   onBackToExchange,
 }: AdminPanelProps) {
@@ -318,6 +325,20 @@ export function AdminPanel({
             </span>
           </button>
 
+          {onRefreshAdminState && (
+            <button
+              type="button"
+              onClick={() => {
+                onRefreshAdminState();
+                flashNotice('Synced latest exchange users, orders & treasury records');
+              }}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2B3139] bg-white dark:bg-[#181A20] text-xs font-semibold text-slate-700 dark:text-[#EAECEF] hover:border-[#F0B90B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+              Refresh
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleExportCsv}
@@ -339,6 +360,22 @@ export function AdminPanel({
           )}
         </div>
       </div>
+
+      {adminError && (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl bg-rose-500/10 border border-rose-500/30 px-4 py-2.5 text-xs sm:text-sm font-medium text-rose-600 dark:text-[#F6465D]">
+          <span>{adminError}</span>
+          {onClearAdminError && (
+            <button
+              type="button"
+              onClick={onClearAdminError}
+              aria-label="Dismiss error"
+              className="p-1 hover:opacity-80 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      )}
 
       {notice && (
         <div className="mt-4 rounded-xl bg-[#F0B90B]/10 border border-[#F0B90B]/30 px-4 py-2.5 text-xs sm:text-sm font-medium text-amber-700 dark:text-[#F0B90B]">

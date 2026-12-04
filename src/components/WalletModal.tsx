@@ -58,7 +58,7 @@ export function WalletModal({
           <div className="flex items-center justify-between text-xs">
             <span className="text-slate-500 dark:text-[#848E9C]">Wallet Session</span>
             <span className="font-mono font-semibold text-slate-900 dark:text-white">
-              {walletConnected ? '0x71C9...89A4' : 'Paper Desk Mode'}
+              {walletConnected ? '0x71C9...89A4' : 'Exchange Account'}
             </span>
           </div>
           <div className="flex items-center justify-between text-xs">
@@ -77,7 +77,7 @@ export function WalletModal({
 
         <div className="space-y-2">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Paper Margin Faucet (Instant Test Collateral)
+            Quick USDT Collateral Allocation
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <button
@@ -123,7 +123,7 @@ export function WalletModal({
               : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11]'
           }`}
         >
-          {walletConnected ? 'Disconnect Wallet' : 'Connect Simulated Wallet (0x71C9...89A4)'}
+          {walletConnected ? 'Disconnect Wallet' : 'Connect Web3 Wallet (0x71C9...89A4)'}
         </button>
       </div>
     </div>

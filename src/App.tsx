@@ -39,6 +39,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { AdminLoginPage } from './components/AdminLoginPage';
 import { AuthModal } from './components/AuthModal';
 import { LegalDocKey, LegalModal } from './components/LegalModal';
+import { UserDashboard } from './components/UserDashboard';
 
 const BRAND_LOGO_URL = '/assets/aistudio/Metallic_C_E_Logo_with_Golden_Swoosh__1__ddbe6545.png';
 
@@ -60,6 +61,7 @@ export default function App() {
   const [userToken, setUserToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
   const [userOrders, setUserOrders] = useState<PlanOrder[]>([]);
+  const [userTransactions, setUserTransactions] = useState<TreasuryTx[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | 'account'>('signup');
   const [authContextMsg, setAuthContextMsg] = useState<string | null>(null);
@@ -69,6 +71,7 @@ export default function App() {
   // Admin Auth & Console State (in-memory only, never localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminEmail, setAdminEmail] = useState<string>('');
+  const [adminActionError, setAdminActionError] = useState<string | null>(null);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>(INITIAL_ADMIN_USERS);
   const [planOrders, setPlanOrders] = useState<PlanOrder[]>(INITIAL_PLAN_ORDERS);
   const [treasuryTxs, setTreasuryTxs] = useState<TreasuryTx[]>(INITIAL_TREASURY_TXS);
@@ -222,13 +225,18 @@ export default function App() {
     try {
       const res = await fetch('/api/admin/state', {
         headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
       if (res.status === 401) {
         setAdminToken(null);
         setAdminEmail('');
+        setAdminActionError(null);
         return;
       }
-      if (!res.ok) return;
+      if (!res.ok) {
+        setAdminActionError(`Unable to sync admin state (HTTP ${res.status}).`);
+        return;
+      }
       const data = (await res.json()) as {
         users?: AdminUser[];
         planOrders?: PlanOrder[];
@@ -238,6 +246,7 @@ export default function App() {
         vaults?: StakingVault[];
         platformControls?: PlatformControls;
       };
+      setAdminActionError(null);
       if (data.users) setAdminUsers(data.users);
       if (data.planOrders) setPlanOrders(data.planOrders);
       if (data.treasuryTxs) setTreasuryTxs(data.treasuryTxs);
@@ -246,7 +255,7 @@ export default function App() {
       if (data.vaults) setVaults(data.vaults);
       if (data.platformControls) setPlatformControls(data.platformControls);
     } catch {
-      // Ignore transient network errors
+      setAdminActionError('Network error while refreshing admin console data.');
     }
   }, []);
 
@@ -597,6 +606,30 @@ export default function App() {
     }));
   };
 
+  const refreshUserAccount = useCallback(async (tokenOverride?: string) => {
+    const token = tokenOverride ?? userToken;
+    if (!token) return;
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        user?: AuthUserProfile;
+        orders?: PlanOrder[];
+        transactions?: TreasuryTx[];
+      };
+      if (data.user) {
+        setCurrentUser(data.user);
+        setActivePlanId(data.user.planId);
+      }
+      if (data.orders) setUserOrders(data.orders);
+      if (data.transactions) setUserTransactions(data.transactions);
+    } catch {
+      // Ignore network errors on background sync
+    }
+  }, [userToken]);
+
   // Real User Plan Purchase (backed by /api/plans/purchase)
   const handlePurchasePlan = async (payload: {
     planId: MembershipPlan['id'];
@@ -633,6 +666,7 @@ export default function App() {
         setCurrentUser(data.user);
         setActivePlanId(data.user.planId);
       }
+      void refreshUserAccount(userToken);
       return {
         ok: true,
         message:
@@ -664,6 +698,22 @@ export default function App() {
     );
   };
 
+  const readAdminError = async (res: Response, fallback: string) => {
+    if (res.status === 401) {
+      setAdminToken(null);
+      setAdminEmail('');
+      setAdminActionError(null);
+      return;
+    }
+    try {
+      const raw = await res.text();
+      const parsed = raw ? (JSON.parse(raw) as { error?: string }) : null;
+      setAdminActionError(parsed?.error || `${fallback} (HTTP ${res.status}).`);
+    } catch {
+      setAdminActionError(`${fallback} (HTTP ${res.status}).`);
+    }
+  };
+
   const handleUpdatePlan = async (
     planId: MembershipPlan['id'],
     patch: Partial<MembershipPlan>
@@ -678,15 +728,19 @@ export default function App() {
         },
         body: JSON.stringify(patch),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to update plan');
+        return;
+      }
       const data = (await res.json()) as {
         plans?: MembershipPlan[];
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.plans) setPlans(data.plans);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while updating membership plan.');
     }
   };
 
@@ -701,15 +755,19 @@ export default function App() {
         },
         body: JSON.stringify(patch),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to update staking vault');
+        return;
+      }
       const data = (await res.json()) as {
         vaults?: StakingVault[];
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.vaults) setVaults(data.vaults);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while updating staking vault.');
     }
   };
 
@@ -728,11 +786,15 @@ export default function App() {
         },
         body: JSON.stringify({ ...patch, logAction }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to update user account');
+        return;
+      }
       const data = (await res.json()) as {
         user?: AdminUser;
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.user) {
         setAdminUsers((prev) =>
           prev.map((u) => (u.id === userId ? data.user! : u))
@@ -755,7 +817,7 @@ export default function App() {
       }
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while updating user account.');
     }
   };
 
@@ -766,8 +828,12 @@ export default function App() {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${adminToken}` },
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to remove user account');
+        return;
+      }
       const data = (await res.json()) as { auditLogs?: AdminAuditLog[] };
+      setAdminActionError(null);
       setAdminUsers((prev) => prev.filter((u) => u.id !== userId));
       if (currentUser && currentUser.id === userId) {
         setCurrentUser(null);
@@ -776,7 +842,7 @@ export default function App() {
       }
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while removing user account.');
     }
   };
 
@@ -794,13 +860,17 @@ export default function App() {
         },
         body: JSON.stringify({ decision }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to process plan order');
+        return;
+      }
       const data = (await res.json()) as {
         order?: PlanOrder;
         users?: AdminUser[];
         treasuryTxs?: TreasuryTx[];
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.order) {
         setPlanOrders((prev) =>
           prev.map((o) => (o.id === orderId ? data.order! : o))
@@ -813,7 +883,7 @@ export default function App() {
       if (data.treasuryTxs) setTreasuryTxs(data.treasuryTxs);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while processing plan order.');
     }
   };
 
@@ -831,13 +901,17 @@ export default function App() {
         },
         body: JSON.stringify({ decision }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to process treasury transaction');
+        return;
+      }
       const data = (await res.json()) as {
         tx?: TreasuryTx;
         users?: AdminUser[];
         planOrders?: PlanOrder[];
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.tx) {
         setTreasuryTxs((prev) =>
           prev.map((t) => (t.id === txId ? data.tx! : t))
@@ -847,7 +921,7 @@ export default function App() {
       if (data.planOrders) setPlanOrders(data.planOrders);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while processing treasury transaction.');
     }
   };
 
@@ -862,15 +936,19 @@ export default function App() {
         },
         body: JSON.stringify({ key }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to toggle platform control');
+        return;
+      }
       const data = (await res.json()) as {
         platformControls?: PlatformControls;
         auditLogs?: AdminAuditLog[];
       };
+      setAdminActionError(null);
       if (data.platformControls) setPlatformControls(data.platformControls);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
     } catch {
-      // Ignore network error
+      setAdminActionError('Network error while toggling platform control.');
     }
   };
 
@@ -880,6 +958,7 @@ export default function App() {
       return (
         <AdminLoginPage
           onSuccess={(token, email) => {
+            setAdminActionError(null);
             setAdminToken(token);
             setAdminEmail(email);
           }}
@@ -913,9 +992,15 @@ export default function App() {
             revenueSeries={INITIAL_DAILY_REVENUE}
             deskUsdtBalance={holdings['USDT'] ?? 0}
             adminEmail={adminEmail}
+            adminError={adminActionError}
+            onClearAdminError={() => setAdminActionError(null)}
+            onRefreshAdminState={() => {
+              if (adminToken) void fetchAdminState(adminToken);
+            }}
             onAdminLogout={() => {
               setAdminToken(null);
               setAdminEmail('');
+              setAdminActionError(null);
             }}
             onBackToExchange={() => navigateTo('/', 'markets')}
           />
@@ -943,7 +1028,7 @@ export default function App() {
   };
 
   const zone3Label = currentUser
-    ? currentUser.name.split(' ')[0]
+    ? `${currentUser.name.split(' ')[0]} · Dashboard`
     : walletConnected
     ? '0x71C9...89A4'
     : 'Sign Up / Account';
@@ -996,11 +1081,21 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                if (currentUser && userToken) {
+                  setActiveTab('dashboard');
+                  void refreshUserAccount(userToken);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                  return;
+                }
                 setAuthContextMsg(null);
-                setAuthModalMode(currentUser ? 'account' : 'signup');
+                setAuthModalMode('signup');
                 setAuthModalOpen(true);
               }}
-              className="px-3.5 sm:px-4 min-h-[40px] rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer max-w-[160px] truncate"
+              className={`px-3.5 sm:px-4 min-h-[40px] rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer max-w-[180px] truncate ${
+                activeTab === 'dashboard' && currentUser
+                  ? 'bg-[#0ECB81] text-[#0B0E11]'
+                  : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11]'
+              }`}
             >
               {zone3Label}
             </button>
@@ -1081,6 +1176,43 @@ export default function App() {
             onTradeAsset={handleTradeAsset}
           />
         )}
+
+        {activeTab === 'dashboard' && currentUser && userToken && (
+          <UserDashboard
+            user={currentUser}
+            userToken={userToken}
+            activePlan={activePlan}
+            userOrders={userOrders}
+            userTransactions={userTransactions}
+            btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
+            isDark={isDark}
+            walletConnected={walletConnected}
+            onToggleTheme={() => setIsDark((d) => !d)}
+            onToggleWallet={() => setWalletConnected((v) => !v)}
+            onUserUpdated={(updated) => {
+              setCurrentUser(updated);
+              setActivePlanId(updated.planId);
+            }}
+            onRefreshAccount={() => refreshUserAccount(userToken)}
+            onTransactionCreated={(tx, updatedUser) => {
+              setUserTransactions((prev) => [tx, ...prev]);
+              if (updatedUser) {
+                setCurrentUser(updatedUser);
+                setActivePlanId(updatedUser.planId);
+              }
+            }}
+            onNavigateToPlans={() => handleSelectPublicTab('plans')}
+            onNavigateToMarkets={() => handleSelectPublicTab('markets')}
+            onNavigateToFutures={() => handleSelectPublicTab('futures')}
+            onLogout={() => {
+              setUserToken(null);
+              setCurrentUser(null);
+              setUserOrders([]);
+              setUserTransactions([]);
+              setActiveTab('markets');
+            }}
+          />
+        )}
       </main>
 
       {/* Professional Institutional Exchange Footer */}
@@ -1154,13 +1286,19 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (currentUser && userToken) {
+                        setActiveTab('dashboard');
+                        void refreshUserAccount(userToken);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                        return;
+                      }
                       setAuthContextMsg(null);
-                      setAuthModalMode(currentUser ? 'account' : 'signup');
+                      setAuthModalMode('signup');
                       setAuthModalOpen(true);
                     }}
                     className="hover:text-amber-600 dark:hover:text-[#F0B90B] transition-colors cursor-pointer py-0.5"
                   >
-                    {currentUser ? 'Account & Deposit Proof' : 'Register / Client Sign In'}
+                    {currentUser ? 'Account Dashboard' : 'Register / Client Sign In'}
                   </button>
                 </li>
                 <li>
@@ -1377,12 +1515,17 @@ export default function App() {
         user={currentUser}
         userToken={userToken}
         userOrders={userOrders}
-        onAuthSuccess={(token, user, orders) => {
+        onAuthSuccess={(token, user, orders, transactions) => {
+          const cameFromPlan = Boolean(authContextMsg);
           setUserToken(token);
           setCurrentUser(user);
           setUserOrders(orders);
+          setUserTransactions(transactions ?? []);
           setActivePlanId(user.planId);
           setAuthContextMsg(null);
+          if (!cameFromPlan) {
+            setActiveTab('dashboard');
+          }
         }}
         onUserUpdated={(user) => {
           setCurrentUser(user);
@@ -1392,6 +1535,8 @@ export default function App() {
           setUserToken(null);
           setCurrentUser(null);
           setUserOrders([]);
+          setUserTransactions([]);
+          setActiveTab('markets');
         }}
         walletConnected={walletConnected}
         onToggleWallet={() => setWalletConnected((v) => !v)}

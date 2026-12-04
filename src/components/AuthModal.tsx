@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, CheckCircle2, Copy, Eye, EyeOff, LogOut, Moon, Sun, UserPlus, Wallet, X } from 'lucide-react';
 import { OFFICIAL_PAYMENT_WALLETS } from '../data/paymentWallets';
-import { AuthUserProfile, MembershipPlan, PlanOrder } from '../types/crypto';
+import { AuthUserProfile, MembershipPlan, PlanOrder, TreasuryTx } from '../types/crypto';
 import { CoinIcon } from './CoinIcon';
 
 interface AuthModalProps {
@@ -11,7 +11,12 @@ interface AuthModalProps {
   user: AuthUserProfile | null;
   userToken: string | null;
   userOrders: PlanOrder[];
-  onAuthSuccess: (token: string, user: AuthUserProfile, orders: PlanOrder[]) => void;
+  onAuthSuccess: (
+    token: string,
+    user: AuthUserProfile,
+    orders: PlanOrder[],
+    transactions?: TreasuryTx[]
+  ) => void;
   onUserUpdated: (user: AuthUserProfile) => void;
   onLogout: () => void;
   walletConnected: boolean;
@@ -102,20 +107,27 @@ export function AuthModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      let data: {
         token?: string;
         user?: AuthUserProfile;
         orders?: PlanOrder[];
+        transactions?: TreasuryTx[];
         error?: string;
-      };
+      } = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok || !data.token || !data.user) {
-        setError(data.error || 'Authentication failed.');
+        setError(data.error || `Authentication failed (HTTP ${res.status}).`);
         return;
       }
-      onAuthSuccess(data.token, data.user, data.orders || []);
+      onAuthSuccess(data.token, data.user, data.orders || [], data.transactions || []);
       onClose();
     } catch {
-      setError('Network error. Please try again.');
+      setError('Unable to reach server. Please check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -152,9 +164,15 @@ export function AuthModal({
           txHash: depositHash,
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const rawText = await res.text();
+      let data: { error?: string } = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        setDepositNotice(data.error || 'Failed to submit deposit.');
+        setDepositNotice(data.error || `Failed to submit deposit (HTTP ${res.status}).`);
         return;
       }
       setDepositHash('');
@@ -544,21 +562,8 @@ export function AuthModal({
           </div>
         )}
 
-        {/* Desk Wallet & Theme Controls */}
+        {/* Wallet & Theme Controls */}
         <div className="pt-3 border-t border-slate-200 dark:border-[#2B3139] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-slate-500 dark:text-[#848E9C]">
-              Trading Desk Paper Margin: <span className="font-mono font-semibold text-slate-900 dark:text-white">${usdtBalance.toLocaleString('en-US', { maximumFractionDigits: 2 })}</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => onDepositPaperUsdt(10000)}
-              className="min-h-[36px] px-2 font-mono font-semibold text-amber-600 dark:text-[#F0B90B] hover:underline cursor-pointer"
-            >
-              +$10k Demo Margin
-            </button>
-          </div>
-
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"

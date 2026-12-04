@@ -2,7 +2,7 @@ export type AssetCategory = 'Layer 1' | 'Layer 2' | 'DeFi' | 'Payments';
 
 export type Timeframe = '15m' | '1H' | '4H' | '1D' | '1W';
 
-export type NavTab = 'markets' | 'futures' | 'charts' | 'plans' | 'portfolio' | 'admin';
+export type NavTab = 'markets' | 'futures' | 'charts' | 'plans' | 'portfolio' | 'dashboard' | 'admin';
 
 export interface MarketAsset {
   id: string;
@@ -143,6 +143,8 @@ export interface AdminUser {
   riskScore: 'Low' | 'Medium' | 'Elevated';
   joinedAt: string;
   lastActive: string;
+  kycDocType?: string;
+  kycDocNumber?: string;
 }
 
 export interface PlanOrder {
@@ -175,6 +177,8 @@ export interface AuthUserProfile {
   accountStatus: 'active' | 'frozen';
   usdtBalance: number;
   joinedAt: string;
+  kycDocType?: string;
+  kycDocNumber?: string;
 }
 
 export interface TreasuryTx {
