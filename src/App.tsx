@@ -62,6 +62,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
   const [userOrders, setUserOrders] = useState<PlanOrder[]>([]);
   const [userTransactions, setUserTransactions] = useState<TreasuryTx[]>([]);
+  const [justRegistered, setJustRegistered] = useState<boolean>(false);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | 'account'>('signup');
   const [authContextMsg, setAuthContextMsg] = useState<string | null>(null);
@@ -1187,6 +1188,8 @@ export default function App() {
             btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
             isDark={isDark}
             walletConnected={walletConnected}
+            justRegistered={justRegistered}
+            onDismissWelcome={() => setJustRegistered(false)}
             onToggleTheme={() => setIsDark((d) => !d)}
             onToggleWallet={() => setWalletConnected((v) => !v)}
             onUserUpdated={(updated) => {
@@ -1209,6 +1212,7 @@ export default function App() {
               setCurrentUser(null);
               setUserOrders([]);
               setUserTransactions([]);
+              setJustRegistered(false);
               setActiveTab('markets');
             }}
           />
@@ -1515,16 +1519,18 @@ export default function App() {
         user={currentUser}
         userToken={userToken}
         userOrders={userOrders}
-        onAuthSuccess={(token, user, orders, transactions) => {
+        onAuthSuccess={(token, user, orders, transactions, authMode) => {
           const cameFromPlan = Boolean(authContextMsg);
           setUserToken(token);
           setCurrentUser(user);
           setUserOrders(orders);
           setUserTransactions(transactions ?? []);
           setActivePlanId(user.planId);
+          setJustRegistered(authMode === 'signup');
           setAuthContextMsg(null);
           if (!cameFromPlan) {
             setActiveTab('dashboard');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }
         }}
         onUserUpdated={(user) => {
@@ -1536,6 +1542,7 @@ export default function App() {
           setCurrentUser(null);
           setUserOrders([]);
           setUserTransactions([]);
+          setJustRegistered(false);
           setActiveTab('markets');
         }}
         walletConnected={walletConnected}

@@ -44,14 +44,29 @@ import {
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
+  process.env.exchang_SESSION_SECRET ||
   crypto
     .createHash('sha256')
     .update(
       process.env.VERCEL_PROJECT_ID ||
         process.env.ADMIN_PASSCODE ||
+        process.env.exchang_ADMIN_PASSWORD ||
         'cryptohub-exchange-session-secret-v1'
     )
     .digest('hex');
+
+function getConfiguredAdminEnv() {
+  const email = (process.env.ADMIN_EMAIL || process.env.exchang_ADMIN_EMAIL || '')
+    .trim()
+    .toLowerCase();
+  const passcode = (
+    process.env.ADMIN_PASSCODE ||
+    process.env.ADMIN_PASSWORD ||
+    process.env.exchang_ADMIN_PASSWORD ||
+    ''
+  ).trim();
+  return { email, passcode };
+}
 
 interface SessionPayload {
   role: 'admin' | 'user';
@@ -712,8 +727,7 @@ export function createApiApp() {
     '/api/admin/status',
     asyncHandler(async (_req, res) => {
       const [claimedAdmin, storage] = await Promise.all([getClaimedAdmin(), getStorageInfo()]);
-      const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-      const envEmail = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+      const { email: envEmail, passcode: envPasscode } = getConfiguredAdminEnv();
       const envConfigured = envPasscode.length > 0;
       const configured = envConfigured || claimedAdmin !== null;
       res.json({
@@ -729,7 +743,7 @@ export function createApiApp() {
     '/api/admin/bootstrap',
     asyncHandler(async (req, res) => {
       const claimedAdmin = await getClaimedAdmin();
-      const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
+      const { passcode: envPasscode } = getConfiguredAdminEnv();
       if (envPasscode.length > 0 || claimedAdmin !== null) {
         res.status(409).json({
           code: 'ALREADY_CONFIGURED',
@@ -774,8 +788,7 @@ export function createApiApp() {
       const email = String(body.email ?? '').trim().toLowerCase();
       const password = String(body.password ?? '');
 
-      const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-      const envEmail = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+      const { email: envEmail, passcode: envPasscode } = getConfiguredAdminEnv();
 
       let authorized = false;
       if (envPasscode.length > 0) {

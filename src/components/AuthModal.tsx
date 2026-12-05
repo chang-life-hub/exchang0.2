@@ -15,7 +15,8 @@ interface AuthModalProps {
     token: string,
     user: AuthUserProfile,
     orders: PlanOrder[],
-    transactions?: TreasuryTx[]
+    transactions?: TreasuryTx[],
+    authMode?: 'signup' | 'login'
   ) => void;
   onUserUpdated: (user: AuthUserProfile) => void;
   onLogout: () => void;
@@ -124,7 +125,7 @@ export function AuthModal({
         setError(data.error || `Authentication failed (HTTP ${res.status}).`);
         return;
       }
-      onAuthSuccess(data.token, data.user, data.orders || [], data.transactions || []);
+      onAuthSuccess(data.token, data.user, data.orders || [], data.transactions || [], mode);
       onClose();
     } catch {
       setError('Unable to reach server. Please check your connection and try again.');
