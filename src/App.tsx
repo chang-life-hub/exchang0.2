@@ -87,9 +87,12 @@ export default function App() {
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const p = new URLSearchParams(window.location.search);
-    return p.get('email');
+    return p.get('email') || window.sessionStorage.getItem('ch_pending_verify_email');
   });
-  const [pendingVerificationToken, setPendingVerificationToken] = useState<string | null>(null);
+  const [pendingVerificationToken, setPendingVerificationToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return window.sessionStorage.getItem('ch_pending_verify_token');
+  });
   const [authPrefillEmail, setAuthPrefillEmail] = useState<string | undefined>(undefined);
   const [userToken, setUserToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
@@ -235,6 +238,10 @@ export default function App() {
       setActivePlanId(session.user.planId);
       setPendingVerificationEmail(null);
       setPendingVerificationToken(null);
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem('ch_pending_verify_email');
+        window.sessionStorage.removeItem('ch_pending_verify_token');
+      }
       setJustRegistered(false);
       if (redirectToDashboard) {
         if (typeof window !== 'undefined') {
@@ -1464,6 +1471,10 @@ export default function App() {
               setCurrentUser(null);
               setPendingVerificationEmail(null);
               setPendingVerificationToken(null);
+              if (typeof window !== 'undefined') {
+                window.sessionStorage.removeItem('ch_pending_verify_email');
+                window.sessionStorage.removeItem('ch_pending_verify_token');
+              }
               setAuthPrefillEmail(undefined);
               setAuthModalMode('signup');
               setAuthModalOpen(true);
@@ -1583,6 +1594,10 @@ export default function App() {
                   setCurrentUser(null);
                   setPendingVerificationEmail(null);
                   setPendingVerificationToken(null);
+                  if (typeof window !== 'undefined') {
+                    window.sessionStorage.removeItem('ch_pending_verify_email');
+                    window.sessionStorage.removeItem('ch_pending_verify_token');
+                  }
                   setUserOrders([]);
                   setUserTransactions([]);
                   setSupportTickets([]);
@@ -1925,6 +1940,10 @@ export default function App() {
           setActivePlanId(user.planId);
           setPendingVerificationEmail(null);
           setPendingVerificationToken(null);
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem('ch_pending_verify_email');
+            window.sessionStorage.removeItem('ch_pending_verify_token');
+          }
           setJustRegistered(authMode === 'signup');
           setAuthContextMsg(null);
           if (!cameFromPlan) {
@@ -1936,6 +1955,14 @@ export default function App() {
           setCurrentUser(null);
           setPendingVerificationEmail(pendingEmail);
           setPendingVerificationToken(pendingToken || null);
+          if (typeof window !== 'undefined') {
+            if (pendingEmail) {
+              window.sessionStorage.setItem('ch_pending_verify_email', pendingEmail);
+            }
+            if (pendingToken) {
+              window.sessionStorage.setItem('ch_pending_verify_token', pendingToken);
+            }
+          }
           setAuthContextMsg(null);
           navigateTo('/verify-email');
         }}
@@ -1949,6 +1976,10 @@ export default function App() {
           setCurrentUser(null);
           setPendingVerificationEmail(null);
           setPendingVerificationToken(null);
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem('ch_pending_verify_email');
+            window.sessionStorage.removeItem('ch_pending_verify_token');
+          }
           setUserOrders([]);
           setUserTransactions([]);
           setSupportTickets([]);

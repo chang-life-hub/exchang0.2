@@ -55,12 +55,17 @@ export function EmailVerificationPage({
   onSignedOut,
 }: EmailVerificationPageProps) {
   const effectiveEmail = (auth.currentUser?.email || pendingEmail || '').trim().toLowerCase();
+  const activePendingToken =
+    pendingToken ||
+    (typeof window !== 'undefined' ? window.sessionStorage.getItem('ch_pending_verify_token') : null);
   const hasIncomingLink = Boolean(
     vtoken || (oobCode && (!actionMode || actionMode === 'verifyEmail'))
   );
 
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [resending, setResending] = useState(false);
+  const [verificationCode, setVerificationCode] = useState('');
+  const [verifyingCode, setVerifyingCode] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     tone: 'info' | 'success' | 'warning' | 'error';
     text: string;
@@ -162,14 +167,17 @@ export function EmailVerificationPage({
 
   const handleCheckVerification = useCallback(
     async (silent = false) => {
-      if (pendingToken) {
+      const tokenToCheck =
+        activePendingToken ||
+        (typeof window !== 'undefined' ? window.sessionStorage.getItem('ch_pending_verify_token') : null);
+      if (tokenToCheck) {
         if (!silent) setCheckingStatus(true);
         if (!silent) setStatusMessage(null);
         try {
           const res = await fetch('/api/auth/verification-status', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pendingToken }),
+            body: JSON.stringify({ pendingToken: tokenToCheck }),
           });
           const raw = await res.text();
           const data = (raw ? JSON.parse(raw) : {}) as {
@@ -255,14 +263,14 @@ export function EmailVerificationPage({
         if (!silent) setCheckingStatus(false);
       }
     },
-    [pendingToken, onVerifiedSuccess]
+    [activePendingToken, onVerifiedSuccess]
   );
 
   // Auto-refresh verification state when user returns to this tab after clicking the email button
   useEffect(() => {
     if (linkState === 'verifying' || linkState === 'verified') return;
     const onFocusOrVisible = () => {
-      if (document.visibilityState === 'visible' && (pendingToken || auth.currentUser)) {
+      if (document.visibilityState === 'visible' && (activePendingToken || auth.currentUser)) {
         void handleCheckVerification(true);
       }
     };
@@ -272,18 +280,85 @@ export function EmailVerificationPage({
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [handleCheckVerification, linkState, pendingToken]);
+  }, [handleCheckVerification, linkState, activePendingToken]);
+
+  const handleVerifyCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = verificationCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanCode.length !== 6) {
+      setStatusMessage({
+        tone: 'error',
+        text: 'Please enter the 6-digit verification code sent to your email.',
+      });
+      return;
+    }
+    const tokenToUse =
+      activePendingToken ||
+      (typeof window !== 'undefined' ? window.sessionStorage.getItem('ch_pending_verify_token') : null);
+    setStatusMessage(null);
+    setVerifyingCode(true);
+    try {
+      const res = await fetch('/api/auth/verify-email-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: cleanCode,
+          ...(tokenToUse ? { pendingToken: tokenToUse } : {}),
+          ...(effectiveEmail ? { email: effectiveEmail } : {}),
+        }),
+      });
+      const raw = await res.text();
+      const data = (raw ? JSON.parse(raw) : {}) as {
+        status?: string;
+        token?: string;
+        user?: AuthUserProfile;
+        orders?: PlanOrder[];
+        transactions?: TreasuryTx[];
+        supportTickets?: SupportTicket[];
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.user) {
+        setStatusMessage({
+          tone: 'error',
+          text: data.error || `Verification failed (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      setStatusMessage({
+        tone: 'success',
+        text: 'Email verified! Redirecting you to your CryptoHub Dashboard...',
+      });
+      onVerifiedSuccess({
+        token: data.token,
+        user: data.user,
+        orders: data.orders || [],
+        transactions: data.transactions || [],
+        supportTickets: data.supportTickets || [],
+      });
+    } catch {
+      setStatusMessage({
+        tone: 'error',
+        text: 'Network error verifying code. Please try again.',
+      });
+    } finally {
+      setVerifyingCode(false);
+    }
+  };
 
   const handleResendEmail = async () => {
     setStatusMessage(null);
     setResending(true);
     try {
-      if (pendingToken) {
+      const tokenForResend =
+        activePendingToken ||
+        (typeof window !== 'undefined' ? window.sessionStorage.getItem('ch_pending_verify_token') : null);
+      if (tokenForResend || (effectiveEmail && !auth.currentUser)) {
         const res = await fetch('/api/auth/resend-verification-link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            pendingToken,
+            ...(tokenForResend ? { pendingToken: tokenForResend } : {}),
+            ...(effectiveEmail ? { email: effectiveEmail } : {}),
             origin: typeof window !== 'undefined' ? window.location.origin : undefined,
           }),
         });
@@ -291,6 +366,7 @@ export function EmailVerificationPage({
         const data = (raw ? JSON.parse(raw) : {}) as {
           ok?: boolean;
           code?: string;
+          pendingToken?: string;
           rateLimit?: ResendRateLimitStatus;
           error?: string;
         };
@@ -306,13 +382,16 @@ export function EmailVerificationPage({
           if (data.rateLimit) setRateLimit(data.rateLimit);
           return;
         }
+        if (data.pendingToken && typeof window !== 'undefined') {
+          window.sessionStorage.setItem('ch_pending_verify_token', data.pendingToken);
+        }
         const updatedRl = recordResendAttempt(effectiveEmail);
         setRateLimit(data.rateLimit || updatedRl);
         setStatusMessage({
           tone: 'success',
           text: `A fresh Verify Your Email link was sent from CryptoHub to ${
             effectiveEmail || 'your inbox'
-          }. Please check your Inbox or Spam folder.`,
+          }. Please check your Inbox, Updates, or Spam folder.`,
         });
         return;
       }
@@ -343,7 +422,7 @@ export function EmailVerificationPage({
   };
 
   const displayEmail = linkEmail || effectiveEmail;
-  const canResendDirectly = Boolean(pendingToken || auth.currentUser);
+  const canResendDirectly = Boolean(pendingToken || effectiveEmail || auth.currentUser);
 
   return (
     <section className="max-w-xl mx-auto py-8 sm:py-12 px-2">
@@ -494,17 +573,43 @@ export function EmailVerificationPage({
             <>
               <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] p-4 sm:p-5 space-y-3">
                 <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  We sent a branded security email from <strong className="text-slate-900 dark:text-white">CryptoHub</strong> with a <strong className="text-amber-600 dark:text-[#F0B90B]">Verify Your Email</strong> button to:
+                  We sent a <strong className="text-slate-900 dark:text-white">CryptoHub Security Verification</strong> email with a 6-digit code and <strong className="text-amber-600 dark:text-[#F0B90B]">Verify Your Email</strong> button to:
                 </p>
                 <div className="px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] font-mono text-sm font-bold text-slate-900 dark:text-white break-all">
                   {displayEmail || 'your registered email address'}
                 </div>
                 <ul className="space-y-1.5 text-xs text-slate-600 dark:text-[#848E9C]">
-                  <li>1. Open your inbox (Gmail, Outlook, Yahoo, or work email) and check Spam/Promotions if needed.</li>
-                  <li>2. Click the gold <strong className="text-slate-900 dark:text-white">Verify Your Email</strong> button inside the email.</li>
-                  <li>3. You will be redirected automatically, or click <strong className="text-slate-900 dark:text-white">I&apos;ve Verified — Continue</strong> below.</li>
+                  <li>1. Open your inbox (check Spam/Updates/All Mail if needed).</li>
+                  <li>2. Enter the <strong className="text-slate-900 dark:text-white">6-digit code</strong> below, OR click <strong className="text-slate-900 dark:text-white">Verify Your Email</strong> inside the email.</li>
+                  <li>3. Your account unlocks and opens your CryptoHub Dashboard automatically.</li>
                 </ul>
               </div>
+
+              {/* Direct 6-Digit Code Verification Form */}
+              <form onSubmit={handleVerifyCodeSubmit} className="space-y-2.5">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Enter 6-Digit Verification Code
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={verificationCode}
+                    onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="e.g. 946795"
+                    className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] font-mono text-base font-bold tracking-[0.35em] text-center sm:text-left text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#F0B90B]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={verifyingCode || verificationCode.replace(/\D/g, '').length !== 6}
+                    className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-55 text-[#0B0E11] text-sm font-bold transition-colors cursor-pointer shrink-0"
+                  >
+                    {verifyingCode ? 'Verifying...' : 'Verify Code'}
+                  </button>
+                </div>
+              </form>
 
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-800 dark:text-[#F0B90B] flex items-start gap-2.5">
                 <Clock className="w-4 h-4 shrink-0 mt-0.5" />
@@ -534,10 +639,10 @@ export function EmailVerificationPage({
                   type="button"
                   disabled={checkingStatus}
                   onClick={() => void handleCheckVerification(false)}
-                  className="w-full min-h-[46px] py-2.5 px-4 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-60 text-[#0B0E11] text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  className="w-full min-h-[42px] py-2 px-4 rounded-xl border border-slate-200 dark:border-[#2B3139] hover:border-[#F0B90B] disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
-                  <RefreshCw className={`w-4 h-4 ${checkingStatus ? 'animate-spin' : ''}`} />
-                  {checkingStatus ? 'Checking Verification Status...' : "I've Verified — Continue to Dashboard"}
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  {checkingStatus ? 'Checking Verification Status...' : "Already Clicked Email Link? Check Status"}
                 </button>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -595,7 +700,7 @@ export function EmailVerificationPage({
           )}
 
           {/* Footer Back Action */}
-          <div className="pt-3 border-t border-slate-200 dark:border-[#2B3139] flex items-center justify-between gap-2 text-xs">
+          <div className="pt-3 border-t border-slate-200 dark:border-[#2B3139] flex flex-wrap items-center justify-between gap-2 text-xs">
             <button
               type="button"
               onClick={onBackToMarkets}
@@ -604,9 +709,13 @@ export function EmailVerificationPage({
               <ArrowLeft className="w-3.5 h-3.5" />
               Back to Public Markets
             </button>
-            <span className="text-[11px] text-slate-400 dark:text-[#848E9C]">
-              CryptoHub Exchange · Verified Account Security
-            </span>
+            <button
+              type="button"
+              onClick={() => onOpenSignIn(displayEmail)}
+              className="text-[11px] font-semibold text-amber-600 dark:text-[#F0B90B] hover:underline cursor-pointer"
+            >
+              Already verified? Sign In
+            </button>
           </div>
         </div>
       </div>

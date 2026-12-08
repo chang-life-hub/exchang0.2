@@ -35,7 +35,9 @@ import {
   createTreasuryTx,
   createUser,
   deleteOtpChallenge,
+  deleteOtpChallengesByEmail,
   deleteUserById,
+  findLatestOtpChallengeByEmail,
   findPlanOrderById,
   findSupportTicketById,
   findTreasuryTxById,
@@ -495,17 +497,32 @@ async function issueAndSendVerificationLink(params: {
 }): Promise<{ sent: boolean; reason?: string }> {
   const linkId = `vlink-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
   const rawSecret = crypto.randomBytes(24).toString('base64url');
-  const hashed = hashSecret(rawSecret);
+  const hashedLink = hashSecret(rawSecret);
 
-  await saveOtpChallenge({
-    id: linkId,
-    email: params.user.email,
-    purpose: 'verify-link',
-    salt: hashed.salt,
-    hash: hashed.hash,
-    expiresAt: Date.now() + 30 * 60 * 1000,
-    attempts: 0,
-  });
+  const code = String(crypto.randomInt(100000, 999999));
+  const codeId = `vcode-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const hashedCode = hashSecret(code);
+
+  await Promise.all([
+    saveOtpChallenge({
+      id: linkId,
+      email: params.user.email,
+      purpose: 'verify-link',
+      salt: hashedLink.salt,
+      hash: hashedLink.hash,
+      expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+      attempts: 0,
+    }),
+    saveOtpChallenge({
+      id: codeId,
+      email: params.user.email,
+      purpose: 'verify-code',
+      salt: hashedCode.salt,
+      hash: hashedCode.hash,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+      attempts: 0,
+    }),
+  ]);
 
   const vtoken = `${linkId}.${rawSecret}`;
   const verificationUrl = `${params.origin}/verify-email?vtoken=${encodeURIComponent(vtoken)}`;
@@ -513,10 +530,11 @@ async function issueAndSendVerificationLink(params: {
   const sentRes = await sendVerificationLinkEmail({
     to: params.user.email,
     verificationUrl,
+    code,
     recipientName: params.user.name,
   });
   if (!sentRes.sent) {
-    await deleteOtpChallenge(linkId);
+    await Promise.all([deleteOtpChallenge(linkId), deleteOtpChallenge(codeId)]);
     return { sent: false, reason: sentRes.reason };
   }
   recordVerifyLinkSend(params.user.email);
@@ -1101,7 +1119,7 @@ export function createApiApp() {
         return;
       }
 
-      await deleteOtpChallenge(challenge.id);
+      await deleteOtpChallengesByEmail(user.email, ['verify-link', 'verify-code']);
 
       if (user.accountStatus === 'frozen') {
         res.status(403).json({
@@ -1160,28 +1178,153 @@ export function createApiApp() {
   );
 
   app.post(
+    '/api/auth/verify-email-code',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const pendingToken = String(body.pendingToken ?? '').trim();
+      const rawEmail = String(body.email ?? '').trim().toLowerCase();
+      const cleanCode = String(body.code ?? '').trim();
+
+      let targetEmail = isValidEmail(rawEmail) ? rawEmail : '';
+      if (pendingToken) {
+        const pendingSession = verifySession(pendingToken);
+        if (pendingSession && pendingSession.role === 'pending-verify') {
+          targetEmail = pendingSession.email.toLowerCase();
+        }
+      }
+
+      if (!targetEmail) {
+        res.status(400).json({
+          error: 'Email address is required to verify your code. Please sign in or register again.',
+        });
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanCode)) {
+        res.status(400).json({ error: 'Please enter the 6-digit verification code from your email.' });
+        return;
+      }
+
+      const user = await findUserByEmail(targetEmail);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found. Please register again.' });
+        return;
+      }
+      if (user.accountStatus === 'frozen') {
+        res.status(403).json({ error: 'Account is temporarily frozen by Compliance. Contact support.' });
+        return;
+      }
+
+      const challenge = await findLatestOtpChallengeByEmail(user.email, 'verify-code');
+      if (!challenge) {
+        res.status(400).json({
+          error: 'No active verification code found. Please click Resend Verification Email to get a new code.',
+        });
+        return;
+      }
+      if (Date.now() > challenge.expiresAt) {
+        await deleteOtpChallenge(challenge.id);
+        res.status(400).json({
+          error: 'This verification code has expired (30-minute limit). Please request a new code.',
+        });
+        return;
+      }
+      if (challenge.attempts >= 5) {
+        await deleteOtpChallenge(challenge.id);
+        res.status(429).json({
+          error: 'Too many invalid attempts. Please click Resend Verification Email to get a fresh code.',
+        });
+        return;
+      }
+      if (!verifySecretHash(cleanCode, { salt: challenge.salt, hash: challenge.hash })) {
+        await incrementOtpAttempts(challenge.id);
+        res.status(401).json({ error: 'Invalid 6-digit verification code. Please check your email and try again.' });
+        return;
+      }
+
+      await deleteOtpChallengesByEmail(user.email, ['verify-link', 'verify-code']);
+
+      const updatedUser =
+        (await updateUserFields(user.id, {
+          emailVerified: true,
+          lastActive: 'Just now',
+        })) ?? { ...user, emailVerified: true };
+
+      await addAudit(
+        updatedUser.name,
+        'Users',
+        `Email address verified via CryptoHub 6-digit code (${updatedUser.email})`,
+        `${updatedUser.uid} · Verified`,
+        'info'
+      );
+
+      const pin = await getUserWithdrawPin(updatedUser.id);
+      const enriched: AdminUser = {
+        ...updatedUser,
+        emailVerified: true,
+        hasWithdrawPin: Boolean(pin || updatedUser.hasWithdrawPin),
+      };
+      const profile = toAuthProfile(enriched);
+      const token = signSession({
+        role: 'user',
+        sub: enriched.id,
+        email: enriched.email,
+        profile,
+      });
+
+      const [orders, transactions, supportTickets] = await Promise.all([
+        listPlanOrders(enriched.id),
+        listTreasuryTxs(enriched.uid),
+        listSupportTickets(enriched.id),
+      ]);
+
+      res.json({
+        status: 'verified',
+        email: enriched.email,
+        message: 'Your email address has been verified and confirmed.',
+        token,
+        user: profile,
+        orders,
+        transactions,
+        supportTickets,
+      });
+    })
+  );
+
+  app.post(
     '/api/auth/resend-verification-link',
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as Record<string, unknown>;
       const pendingToken = String(body.pendingToken ?? '').trim();
-      if (!pendingToken) {
-        res.status(401).json({
-          error: 'Please sign in with your email and password first so we can resend your verification link.',
-        });
-        return;
+      const rawEmail = String(body.email ?? '').trim().toLowerCase();
+
+      let user: AdminUser | null = null;
+      if (pendingToken) {
+        const pendingSession = verifySession(pendingToken);
+        if (pendingSession && pendingSession.role === 'pending-verify') {
+          user = await findUserById(pendingSession.sub);
+        }
+      }
+      if (!user && isValidEmail(rawEmail)) {
+        const candidate = await findUserByEmail(rawEmail);
+        if (candidate && candidate.emailVerified === false) {
+          user = candidate;
+        } else if (candidate && candidate.emailVerified !== false) {
+          res.status(409).json({
+            code: 'ALREADY_VERIFIED',
+            error: 'Your email is already verified. Please sign in to access your dashboard.',
+          });
+          return;
+        }
       }
 
-      const pendingSession = verifySession(pendingToken);
-      if (!pendingSession || pendingSession.role !== 'pending-verify') {
-        res.status(401).json({
-          error: 'Your pending verification session expired. Please sign in with your email and password to resend.',
-        });
-        return;
-      }
-
-      const user = await findUserById(pendingSession.sub);
       if (!user) {
-        res.status(404).json({ error: 'Account not found. Please create an account.' });
+        res.status(401).json({
+          error: 'No pending verification account found for this email. Please sign in or create an account first.',
+        });
+        return;
+      }
+      if (user.accountStatus === 'frozen') {
+        res.status(403).json({ error: 'Account is temporarily frozen by Compliance. Contact support.' });
         return;
       }
       if (user.emailVerified !== false) {
@@ -1219,10 +1362,16 @@ export function createApiApp() {
         return;
       }
 
+      const freshPendingToken = signSession(
+        { role: 'pending-verify', sub: user.id, email: user.email },
+        2 * 60 * 60 * 1000
+      );
       const updatedRl = getVerifyLinkRateLimit(user.email);
       res.json({
         ok: true,
+        email: user.email,
         maskedEmail: maskEmail(user.email),
+        pendingToken: freshPendingToken,
         rateLimit: updatedRl,
       });
     })

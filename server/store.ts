@@ -36,7 +36,7 @@ export interface StoredPasswordRecord {
 export interface OtpChallengeRecord {
   id: string;
   email: string;
-  purpose: 'signup' | 'login' | 'verify-link';
+  purpose: 'signup' | 'login' | 'verify-link' | 'verify-code';
   salt: string;
   hash: string;
   expiresAt: number;
@@ -889,6 +889,66 @@ export async function deleteOtpChallenge(id: string): Promise<void> {
   loadFallbackState();
   otpChallengesFallback.delete(id);
   saveFallbackState();
+}
+
+export async function findLatestOtpChallengeByEmail(
+  email: string,
+  purpose: OtpChallengeRecord['purpose']
+): Promise<OtpChallengeRecord | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  const db = await getDb();
+  if (db) {
+    const rows = await db
+      .collection<OtpDoc>('otp_challenges')
+      .find({ email: cleanEmail, purpose })
+      .sort({ expiresAt: -1 })
+      .limit(1)
+      .toArray();
+    const doc = rows[0];
+    if (!doc) return null;
+    return {
+      id: doc.id,
+      email: doc.email,
+      purpose: doc.purpose,
+      salt: doc.salt,
+      hash: doc.hash,
+      expiresAt: doc.expiresAt,
+      attempts: doc.attempts,
+    };
+  }
+  loadFallbackState();
+  let latest: OtpChallengeRecord | null = null;
+  for (const rec of otpChallengesFallback.values()) {
+    if (rec.email.toLowerCase() === cleanEmail && rec.purpose === purpose) {
+      if (!latest || rec.expiresAt >= latest.expiresAt) {
+        latest = rec;
+      }
+    }
+  }
+  return latest;
+}
+
+export async function deleteOtpChallengesByEmail(
+  email: string,
+  purposes: OtpChallengeRecord['purpose'][]
+): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  const db = await getDb();
+  if (db) {
+    await db
+      .collection('otp_challenges')
+      .deleteMany({ email: cleanEmail, purpose: { $in: purposes } });
+    return;
+  }
+  loadFallbackState();
+  let changed = false;
+  for (const [id, rec] of otpChallengesFallback.entries()) {
+    if (rec.email.toLowerCase() === cleanEmail && purposes.includes(rec.purpose)) {
+      otpChallengesFallback.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) saveFallbackState();
 }
 
 // ==================== WEB3 CONNECTED WALLETS ====================
