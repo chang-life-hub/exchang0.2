@@ -150,7 +150,7 @@ export function PlansAndYield({
 
     if (onPurchasePlan) {
       if (paymentMethod !== 'Desk Balance' && txReference.trim().length < 4) {
-        setDeployMessage('Enter your payment TX hash or bank wire reference to submit this purchase.');
+        setDeployMessage('Enter your blockchain payment TX hash to submit this purchase.');
         return;
       }
       setPurchasing(true);
@@ -229,8 +229,7 @@ export function PlansAndYield({
               Portfolio Allocation Plans
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-              Select a structured allocation tier aligned with your capital window and term horizon,
-              then simulate or deploy capital directly from your USDT balance.
+              Select a structured allocation tier aligned with your capital window and term horizon. Investments of $10,000+ qualify for an automatic 20% cashback bonus ($2,000+ free).
             </p>
           </div>
           <div className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
@@ -344,6 +343,11 @@ export function PlansAndYield({
                 onChange={(e) => setAllocationInput(e.target.value)}
                 className="w-full mt-2 accent-[#F0B90B] cursor-pointer"
               />
+              {parsedAllocation >= 10000 && (
+                <div className="mt-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-1.5 text-xs font-semibold text-emerald-600 dark:text-[#0ECB81]">
+                  20% Offer Unlocked: +${(parsedAllocation * 0.2).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cashback Bonus Included
+                </div>
+              )}
             </div>
 
             <div>
@@ -368,7 +372,7 @@ export function PlansAndYield({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">Payment Method</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">Crypto Payment Channel</div>
                 <select
                   value={paymentMethod}
                   onChange={(e) => setPaymentMethod(e.target.value as PlanOrder['paymentMethod'])}
@@ -377,14 +381,13 @@ export function PlansAndYield({
                   <option value="USDT TRC-20">USDT (TRC-20)</option>
                   <option value="Bitcoin (BTC)">Bitcoin (BTC)</option>
                   <option value="USDT ERC-20">USDT (ERC-20)</option>
-                  <option value="Bank Wire">Bank / Wire Transfer</option>
                   <option value="Desk Balance">Account USDT Balance</option>
                 </select>
               </div>
               {paymentMethod !== 'Desk Balance' ? (
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-                    TX Hash / Wire Ref
+                    Blockchain TX Hash
                   </div>
                   <input
                     type="text"
@@ -393,7 +396,7 @@ export function PlansAndYield({
                     placeholder={
                       paymentMethod === 'Bitcoin (BTC)'
                         ? 'e.g. BTC txid...'
-                        : 'e.g. TRC20 tx hash...'
+                        : 'e.g. TRC20 / ERC20 tx hash...'
                     }
                     className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-100 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] font-mono text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#F0B90B]"
                   />
@@ -414,8 +417,8 @@ export function PlansAndYield({
                 <span className="text-xs font-bold text-slate-900 dark:text-white">
                   Official Plan Payment Wallets
                 </span>
-                <span className="text-[11px] text-slate-500 dark:text-[#848E9C]">
-                  {currentUser ? 'Send & paste TX hash above' : 'Create account, send & buy plan'}
+                <span className="text-[11px] text-amber-600 dark:text-[#F0B90B] font-medium">
+                  Manual verification: Up to 24 hours max
                 </span>
               </div>
 

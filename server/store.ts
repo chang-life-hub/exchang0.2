@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MongoClient, type Db } from 'mongodb';
@@ -11,10 +12,13 @@ import { MEMBERSHIP_PLANS, STAKING_VAULTS } from '../src/data/marketEngine.ts';
 import type {
   AdminAuditLog,
   AdminUser,
+  ConnectedWeb3Wallet,
   MembershipPlan,
   PlanOrder,
   PlatformControls,
   StakingVault,
+  SupportTicket,
+  SupportTicketMessage,
   TreasuryTx,
 } from '../src/types/crypto.ts';
 
@@ -29,31 +33,49 @@ export interface StoredPasswordRecord {
   hash: string;
 }
 
+export interface OtpChallengeRecord {
+  id: string;
+  email: string;
+  purpose: 'signup' | 'login' | 'verify-link';
+  salt: string;
+  hash: string;
+  expiresAt: number;
+  attempts: number;
+}
+
 export interface ExchangeConfigSnapshot {
   plans: MembershipPlan[];
   vaults: StakingVault[];
   platformControls: PlatformControls;
+  telegramUsername: string;
 }
 
 interface PersistedFallbackState {
   claimedAdmin: StoredAdminCredential | null;
   userPasswords: Record<string, StoredPasswordRecord>;
+  userPins: Record<string, StoredPasswordRecord>;
+  otpChallenges: Record<string, OtpChallengeRecord>;
   usersStore: AdminUser[];
   planOrdersStore: PlanOrder[];
   treasuryStore: TreasuryTx[];
   auditStore: AdminAuditLog[];
+  web3WalletsStore: ConnectedWeb3Wallet[];
+  supportTicketsStore: SupportTicket[];
   plansStore: MembershipPlan[];
   vaultsStore: StakingVault[];
   controlsStore: PlatformControls;
+  telegramUsername: string;
 }
 
 type AdminDoc = { _id: 'primary-admin' } & StoredAdminCredential;
 type UserCredDoc = { _id: string; userId: string } & StoredPasswordRecord;
+type OtpDoc = OtpChallengeRecord & { _id: string };
 type ConfigDoc = {
   _id: 'exchange-config';
   plans: MembershipPlan[];
   vaults: StakingVault[];
   platformControls: PlatformControls;
+  telegramUsername?: string;
 };
 type SeqDoc<T> = T & { _seq?: number };
 
@@ -68,6 +90,12 @@ const DEFAULT_CONTROLS: PlatformControls = {
   withdrawalsEnabled: true,
   maintenanceBanner: false,
 };
+
+function defaultTelegramUsername(): string {
+  const raw = (process.env.TELEGRAM_USERNAME || '@CryptoHubSupport').trim();
+  if (!raw) return '@CryptoHubSupport';
+  return raw.startsWith('@') ? raw : `@${raw}`;
+}
 
 function defaultUsers(): AdminUser[] {
   return INITIAL_ADMIN_USERS.map((u) => ({ ...u }));
@@ -96,13 +124,18 @@ function defaultVaults(): StakingVault[] {
 let fallbackLoaded = false;
 let claimedAdminFallback: StoredAdminCredential | null = null;
 const userPasswordsFallback = new Map<string, StoredPasswordRecord>();
+const userPinsFallback = new Map<string, StoredPasswordRecord>();
+const otpChallengesFallback = new Map<string, OtpChallengeRecord>();
 let usersFallback: AdminUser[] = defaultUsers();
 let ordersFallback: PlanOrder[] = defaultOrders();
 let txsFallback: TreasuryTx[] = defaultTxs();
 let auditsFallback: AdminAuditLog[] = defaultAudits();
+let web3WalletsFallback: ConnectedWeb3Wallet[] = [];
+let supportTicketsFallback: SupportTicket[] = [];
 let plansFallback: MembershipPlan[] = defaultPlans();
 let vaultsFallback: StakingVault[] = defaultVaults();
 let controlsFallback: PlatformControls = { ...DEFAULT_CONTROLS };
+let telegramUsernameFallback: string = defaultTelegramUsername();
 
 function loadFallbackState(force = false) {
   if (fallbackLoaded && !force) return;
@@ -121,13 +154,34 @@ function loadFallbackState(force = false) {
         }
       }
     }
+    if (parsed.userPins && typeof parsed.userPins === 'object') {
+      userPinsFallback.clear();
+      for (const [k, v] of Object.entries(parsed.userPins)) {
+        if (v && typeof v.salt === 'string' && typeof v.hash === 'string') {
+          userPinsFallback.set(k, v);
+        }
+      }
+    }
+    if (parsed.otpChallenges && typeof parsed.otpChallenges === 'object') {
+      otpChallengesFallback.clear();
+      for (const [k, v] of Object.entries(parsed.otpChallenges)) {
+        if (v && typeof v.id === 'string' && v.expiresAt > Date.now()) {
+          otpChallengesFallback.set(k, v);
+        }
+      }
+    }
     if (Array.isArray(parsed.usersStore)) usersFallback = parsed.usersStore;
     if (Array.isArray(parsed.planOrdersStore)) ordersFallback = parsed.planOrdersStore;
     if (Array.isArray(parsed.treasuryStore)) txsFallback = parsed.treasuryStore;
     if (Array.isArray(parsed.auditStore)) auditsFallback = parsed.auditStore;
+    if (Array.isArray(parsed.web3WalletsStore)) web3WalletsFallback = parsed.web3WalletsStore;
+    if (Array.isArray(parsed.supportTicketsStore)) supportTicketsFallback = parsed.supportTicketsStore;
     if (Array.isArray(parsed.plansStore)) plansFallback = parsed.plansStore;
     if (Array.isArray(parsed.vaultsStore)) vaultsFallback = parsed.vaultsStore;
     if (parsed.controlsStore) controlsFallback = parsed.controlsStore;
+    if (typeof parsed.telegramUsername === 'string' && parsed.telegramUsername.trim()) {
+      telegramUsernameFallback = parsed.telegramUsername.trim();
+    }
   } catch {
     // Keep defaults if snapshot unreadable
   }
@@ -138,13 +192,18 @@ function saveFallbackState() {
     const snapshot: PersistedFallbackState = {
       claimedAdmin: claimedAdminFallback,
       userPasswords: Object.fromEntries(userPasswordsFallback.entries()),
+      userPins: Object.fromEntries(userPinsFallback.entries()),
+      otpChallenges: Object.fromEntries(otpChallengesFallback.entries()),
       usersStore: usersFallback,
       planOrdersStore: ordersFallback,
       treasuryStore: txsFallback,
       auditStore: auditsFallback,
+      web3WalletsStore: web3WalletsFallback,
+      supportTicketsStore: supportTicketsFallback,
       plansStore: plansFallback,
       vaultsStore: vaultsFallback,
       controlsStore: controlsFallback,
+      telegramUsername: telegramUsernameFallback,
     };
     fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(snapshot), 'utf8');
   } catch {
@@ -305,6 +364,7 @@ async function ensureMongoSeeded(db: Db): Promise<void> {
           plans: defaultPlans(),
           vaults: defaultVaults(),
           platformControls: { ...DEFAULT_CONTROLS },
+          telegramUsername: defaultTelegramUsername(),
         },
       },
       { upsert: true }
@@ -316,17 +376,27 @@ async function ensureMongoSeeded(db: Db): Promise<void> {
   const txsCol = db.collection<SeqDoc<TreasuryTx>>('treasury_txs');
   const auditsCol = db.collection<SeqDoc<AdminAuditLog>>('audit_logs');
   const credsCol = db.collection<UserCredDoc>('user_credentials');
+  const pinsCol = db.collection<UserCredDoc>('user_pins');
+  const otpCol = db.collection<OtpDoc>('otp_challenges');
+  const walletsCol = db.collection<SeqDoc<ConnectedWeb3Wallet>>('web3_wallets');
+  const ticketsCol = db.collection<SeqDoc<SupportTicket>>('support_tickets');
 
   await Promise.all([
     usersCol.createIndex({ id: 1 }, { unique: true }),
     usersCol.createIndex({ email: 1 }, { unique: true }),
     usersCol.createIndex({ uid: 1 }, { unique: true }),
     credsCol.createIndex({ userId: 1 }, { unique: true }),
+    pinsCol.createIndex({ userId: 1 }, { unique: true }),
+    otpCol.createIndex({ id: 1 }, { unique: true }),
     ordersCol.createIndex({ id: 1 }, { unique: true }),
     ordersCol.createIndex({ userId: 1 }),
     txsCol.createIndex({ id: 1 }, { unique: true }),
     txsCol.createIndex({ userUid: 1 }),
     auditsCol.createIndex({ id: 1 }, { unique: true }),
+    walletsCol.createIndex({ address: 1 }, { unique: true }),
+    ticketsCol.createIndex({ id: 1 }, { unique: true }),
+    ticketsCol.createIndex({ ticketNumber: 1 }, { unique: true }),
+    ticketsCol.createIndex({ userId: 1 }),
   ]).catch(() => {
     // Index creation may race safely across lambdas
   });
@@ -414,14 +484,21 @@ export async function getStorageInfo(forceRetry = false): Promise<{
 }
 
 export async function getPublicConfig(): Promise<ExchangeConfigSnapshot> {
+  const envTelegram = (process.env.TELEGRAM_USERNAME || '').trim();
   const db = await getDb();
   if (db) {
     const doc = await db.collection<ConfigDoc>('config_docs').findOne({ _id: 'exchange-config' });
     if (doc) {
+      const tg = envTelegram
+        ? envTelegram.startsWith('@')
+          ? envTelegram
+          : `@${envTelegram}`
+        : doc.telegramUsername || defaultTelegramUsername();
       return {
         plans: doc.plans,
         vaults: doc.vaults,
         platformControls: doc.platformControls,
+        telegramUsername: tg,
       };
     }
   }
@@ -430,7 +507,28 @@ export async function getPublicConfig(): Promise<ExchangeConfigSnapshot> {
     plans: plansFallback,
     vaults: vaultsFallback,
     platformControls: controlsFallback,
+    telegramUsername: envTelegram
+      ? envTelegram.startsWith('@')
+        ? envTelegram
+        : `@${envTelegram}`
+      : telegramUsernameFallback,
   };
+}
+
+export async function updateTelegramUsername(username: string): Promise<string> {
+  const clean = username.trim().replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '');
+  const formatted = clean ? `@${clean}` : '@CryptoHubSupport';
+  const db = await getDb();
+  if (db) {
+    await db
+      .collection<ConfigDoc>('config_docs')
+      .updateOne({ _id: 'exchange-config' }, { $set: { telegramUsername: formatted } });
+    return formatted;
+  }
+  loadFallbackState();
+  telegramUsernameFallback = formatted;
+  saveFallbackState();
+  return formatted;
 }
 
 export async function updatePlanConfig(
@@ -530,6 +628,16 @@ export async function countUsers(): Promise<number> {
   return usersFallback.length;
 }
 
+export async function generateUniqueUid(): Promise<string> {
+  for (let i = 0; i < 12; i++) {
+    const num = crypto.randomInt(100000, 999999);
+    const candidate = `UID-${num}`;
+    const exists = await findUserByUid(candidate);
+    if (!exists) return candidate;
+  }
+  return `UID-${Date.now().toString().slice(-6)}${crypto.randomInt(10, 99)}`;
+}
+
 export async function findUserByEmail(email: string): Promise<AdminUser | null> {
   const cleanEmail = email.trim().toLowerCase();
   const db = await getDb();
@@ -561,6 +669,18 @@ export async function findUserByUid(uid: string): Promise<AdminUser | null> {
   }
   loadFallbackState();
   return usersFallback.find((u) => u.uid === uid) ?? null;
+}
+
+export async function findUserByFirebaseUid(firebaseUid: string): Promise<AdminUser | null> {
+  const clean = firebaseUid.trim();
+  if (!clean) return null;
+  const db = await getDb();
+  if (db) {
+    const row = await db.collection<SeqDoc<AdminUser>>('users').findOne({ firebaseUid: clean });
+    return row ? stripInternal<AdminUser>(row) : null;
+  }
+  loadFallbackState();
+  return usersFallback.find((u) => u.firebaseUid === clean) ?? null;
 }
 
 export async function createUser(
@@ -604,6 +724,17 @@ export async function updateUserFields(
   if (patch.lastActive !== undefined) safePatch.lastActive = patch.lastActive;
   if (patch.kycDocType !== undefined) safePatch.kycDocType = patch.kycDocType;
   if (patch.kycDocNumber !== undefined) safePatch.kycDocNumber = patch.kycDocNumber;
+  if (patch.profileAvatar !== undefined) safePatch.profileAvatar = patch.profileAvatar;
+  if (patch.kycSelfieImage !== undefined) safePatch.kycSelfieImage = patch.kycSelfieImage;
+  if (patch.kycIdFrontImage !== undefined) safePatch.kycIdFrontImage = patch.kycIdFrontImage;
+  if (patch.kycIdBackImage !== undefined) safePatch.kycIdBackImage = patch.kycIdBackImage;
+  if (patch.savedWallets !== undefined) safePatch.savedWallets = patch.savedWallets;
+  if (patch.hasWithdrawPin !== undefined) safePatch.hasWithdrawPin = patch.hasWithdrawPin;
+  if (patch.twoFactorEnabled !== undefined) safePatch.twoFactorEnabled = patch.twoFactorEnabled;
+  if (patch.firebaseUid !== undefined) safePatch.firebaseUid = patch.firebaseUid;
+  if (patch.emailVerified !== undefined) safePatch.emailVerified = patch.emailVerified;
+  if (patch.web3WalletAddress !== undefined) safePatch.web3WalletAddress = patch.web3WalletAddress;
+  if (patch.web3ChainName !== undefined) safePatch.web3ChainName = patch.web3ChainName;
 
   const db = await getDb();
   if (db) {
@@ -632,6 +763,7 @@ export async function deleteUserById(userId: string): Promise<AdminUser | null> 
     if (!existing) return null;
     await db.collection('users').deleteOne({ id: userId });
     await db.collection('user_credentials').deleteOne({ userId });
+    await db.collection('user_pins').deleteOne({ userId });
     return stripInternal<AdminUser>(existing);
   }
 
@@ -640,6 +772,7 @@ export async function deleteUserById(userId: string): Promise<AdminUser | null> 
   if (idx === -1) return null;
   const [removed] = usersFallback.splice(idx, 1);
   userPasswordsFallback.delete(userId);
+  userPinsFallback.delete(userId);
   saveFallbackState();
   return removed;
 }
@@ -669,6 +802,221 @@ export async function setUserPassword(userId: string, cred: StoredPasswordRecord
   saveFallbackState();
 }
 
+// ==================== WITHDRAWAL PIN ====================
+export async function getUserWithdrawPin(userId: string): Promise<StoredPasswordRecord | null> {
+  const db = await getDb();
+  if (db) {
+    const doc = await db.collection<UserCredDoc>('user_pins').findOne({ userId });
+    return doc ? { salt: doc.salt, hash: doc.hash } : null;
+  }
+  loadFallbackState();
+  return userPinsFallback.get(userId) ?? null;
+}
+
+export async function setUserWithdrawPin(userId: string, pinCred: StoredPasswordRecord): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db.collection<UserCredDoc>('user_pins').updateOne(
+      { _id: userId },
+      { $set: { userId, salt: pinCred.salt, hash: pinCred.hash } },
+      { upsert: true }
+    );
+    await updateUserFields(userId, { hasWithdrawPin: true });
+    return;
+  }
+  loadFallbackState();
+  userPinsFallback.set(userId, pinCred);
+  const u = usersFallback.find((row) => row.id === userId);
+  if (u) u.hasWithdrawPin = true;
+  saveFallbackState();
+}
+
+// ==================== 2FA OTP CHALLENGES ====================
+export async function saveOtpChallenge(record: OtpChallengeRecord): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db.collection<OtpDoc>('otp_challenges').updateOne(
+      { _id: record.id },
+      { $set: { ...record, _id: record.id } },
+      { upsert: true }
+    );
+    return;
+  }
+  loadFallbackState();
+  otpChallengesFallback.set(record.id, record);
+  saveFallbackState();
+}
+
+export async function getOtpChallenge(id: string): Promise<OtpChallengeRecord | null> {
+  const db = await getDb();
+  if (db) {
+    const doc = await db.collection<OtpDoc>('otp_challenges').findOne({ id });
+    if (!doc) return null;
+    return {
+      id: doc.id,
+      email: doc.email,
+      purpose: doc.purpose,
+      salt: doc.salt,
+      hash: doc.hash,
+      expiresAt: doc.expiresAt,
+      attempts: doc.attempts,
+    };
+  }
+  loadFallbackState();
+  return otpChallengesFallback.get(id) ?? null;
+}
+
+export async function incrementOtpAttempts(id: string): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db.collection<OtpDoc>('otp_challenges').updateOne({ id }, { $inc: { attempts: 1 } });
+    return;
+  }
+  loadFallbackState();
+  const rec = otpChallengesFallback.get(id);
+  if (rec) {
+    rec.attempts += 1;
+    saveFallbackState();
+  }
+}
+
+export async function deleteOtpChallenge(id: string): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db.collection('otp_challenges').deleteOne({ id });
+    return;
+  }
+  loadFallbackState();
+  otpChallengesFallback.delete(id);
+  saveFallbackState();
+}
+
+// ==================== WEB3 CONNECTED WALLETS ====================
+export async function saveConnectedWeb3Wallet(wallet: ConnectedWeb3Wallet): Promise<void> {
+  const normalizedAddr = wallet.address.trim();
+  const db = await getDb();
+  if (db) {
+    await db
+      .collection<SeqDoc<ConnectedWeb3Wallet>>('web3_wallets')
+      .updateOne(
+        { address: normalizedAddr },
+        { $set: { ...wallet, address: normalizedAddr, _seq: Date.now() } },
+        { upsert: true }
+      );
+    return;
+  }
+  loadFallbackState();
+  const idx = web3WalletsFallback.findIndex(
+    (w) => w.address.toLowerCase() === normalizedAddr.toLowerCase()
+  );
+  if (idx >= 0) {
+    web3WalletsFallback[idx] = { ...wallet, address: normalizedAddr };
+  } else {
+    web3WalletsFallback.unshift({ ...wallet, address: normalizedAddr });
+  }
+  saveFallbackState();
+}
+
+export async function listConnectedWeb3Wallets(): Promise<ConnectedWeb3Wallet[]> {
+  const db = await getDb();
+  if (db) {
+    const rows = await db
+      .collection<SeqDoc<ConnectedWeb3Wallet>>('web3_wallets')
+      .find({})
+      .sort({ _seq: -1 })
+      .toArray();
+    return rows.map((r) => stripInternal<ConnectedWeb3Wallet>(r));
+  }
+  loadFallbackState();
+  return web3WalletsFallback;
+}
+
+export async function removeConnectedWeb3Wallet(address: string): Promise<void> {
+  const clean = address.trim();
+  const db = await getDb();
+  if (db) {
+    await db.collection('web3_wallets').deleteOne({ address: clean });
+    return;
+  }
+  loadFallbackState();
+  web3WalletsFallback = web3WalletsFallback.filter(
+    (w) => w.address.toLowerCase() !== clean.toLowerCase()
+  );
+  saveFallbackState();
+}
+
+// ==================== SUPPORT TICKETS ====================
+export async function createSupportTicket(ticket: SupportTicket): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    await db
+      .collection<SeqDoc<SupportTicket>>('support_tickets')
+      .insertOne({ ...ticket, _seq: Date.now() });
+    return;
+  }
+  loadFallbackState();
+  supportTicketsFallback.unshift(ticket);
+  saveFallbackState();
+}
+
+export async function listSupportTickets(userId?: string): Promise<SupportTicket[]> {
+  const db = await getDb();
+  if (db) {
+    const filter = userId ? { userId } : {};
+    const rows = await db
+      .collection<SeqDoc<SupportTicket>>('support_tickets')
+      .find(filter)
+      .sort({ _seq: -1 })
+      .toArray();
+    return rows.map((r) => stripInternal<SupportTicket>(r));
+  }
+  loadFallbackState();
+  return userId
+    ? supportTicketsFallback.filter((t) => t.userId === userId)
+    : supportTicketsFallback;
+}
+
+export async function findSupportTicketById(id: string): Promise<SupportTicket | null> {
+  const db = await getDb();
+  if (db) {
+    const row = await db.collection<SeqDoc<SupportTicket>>('support_tickets').findOne({ id });
+    return row ? stripInternal<SupportTicket>(row) : null;
+  }
+  loadFallbackState();
+  return supportTicketsFallback.find((t) => t.id === id) ?? null;
+}
+
+export async function appendSupportTicketMessage(
+  ticketId: string,
+  msg: SupportTicketMessage,
+  nextStatus: SupportTicket['status'],
+  updatedAt: string
+): Promise<SupportTicket | null> {
+  const db = await getDb();
+  if (db) {
+    const updated = await db
+      .collection<SeqDoc<SupportTicket>>('support_tickets')
+      .findOneAndUpdate(
+        { id: ticketId },
+        {
+          $push: { messages: msg },
+          $set: { status: nextStatus, updatedAt, _seq: Date.now() },
+        },
+        { returnDocument: 'after' }
+      );
+    return updated ? stripInternal<SupportTicket>(updated) : null;
+  }
+  loadFallbackState();
+  const ticket = supportTicketsFallback.find((t) => t.id === ticketId);
+  if (!ticket) return null;
+  ticket.messages.push(msg);
+  ticket.status = nextStatus;
+  ticket.updatedAt = updatedAt;
+  saveFallbackState();
+  return ticket;
+}
+
+// ==================== ORDERS, TREASURY, AUDITS, ADMIN ====================
 export async function listPlanOrders(userId?: string): Promise<PlanOrder[]> {
   const db = await getDb();
   if (db) {
@@ -843,20 +1191,26 @@ export async function saveClaimedAdmin(cred: StoredAdminCredential): Promise<voi
 }
 
 export async function getAdminConsoleSnapshot() {
-  const [users, planOrders, treasuryTxs, auditLogs, config] = await Promise.all([
-    listUsers(),
-    listPlanOrders(),
-    listTreasuryTxs(),
-    listAuditLogs(),
-    getPublicConfig(),
-  ]);
+  const [users, planOrders, treasuryTxs, auditLogs, config, web3Wallets, supportTickets] =
+    await Promise.all([
+      listUsers(),
+      listPlanOrders(),
+      listTreasuryTxs(),
+      listAuditLogs(),
+      getPublicConfig(),
+      listConnectedWeb3Wallets(),
+      listSupportTickets(),
+    ]);
   return {
     users,
     planOrders,
     treasuryTxs,
     auditLogs,
+    web3Wallets,
+    supportTickets,
     plans: config.plans,
     vaults: config.vaults,
     platformControls: config.platformControls,
+    telegramUsername: config.telegramUsername,
   };
 }

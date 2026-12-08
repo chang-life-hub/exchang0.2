@@ -1,59 +1,111 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { getApp as getAdminApp, getApps as getAdminApps, initializeApp as initAdminApp } from 'firebase-admin/app';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import { OFFICIAL_BTC_ADDRESS, OFFICIAL_TRC20_ADDRESS } from '../src/data/paymentWallets.ts';
 import type {
   AdminAuditLog,
   AdminUser,
   AuthUserProfile,
+  ConnectedWeb3Wallet,
   MembershipPlan,
   PlanOrder,
   PlatformControls,
+  SavedUserWallets,
   StakingVault,
+  SupportTicket,
   TreasuryTx,
 } from '../src/types/crypto.ts';
 import {
+  getSupportInboxAddress,
+  isEmailConfigured,
+  sendOtpEmail,
+  sendSupportReplyToUser,
+  sendSupportTicketToAdmin,
+  sendVerificationLinkEmail,
+  verifyEmailTransport,
+} from './mailer.ts';
+import { getLiveMarketSnapshot } from './markets.ts';
+import {
   appendAuditLogEntry,
-  countUsers,
+  appendSupportTicketMessage,
   createPlanOrder,
+  createSupportTicket,
   createTreasuryTx,
   createUser,
+  deleteOtpChallenge,
   deleteUserById,
   findPlanOrderById,
+  findSupportTicketById,
   findTreasuryTxById,
   findUserByEmail,
+  findUserByFirebaseUid,
   findUserById,
   findUserByUid,
+  generateUniqueUid,
   getAdminConsoleSnapshot,
   getClaimedAdmin,
+  getOtpChallenge,
   getPublicConfig,
   getStorageInfo,
   getUserPassword,
+  getUserWithdrawPin,
+  incrementOtpAttempts,
   listPlanOrders,
+  listSupportTickets,
   listTreasuryTxs,
   listUsers,
+  removeConnectedWeb3Wallet,
   saveClaimedAdmin,
+  saveConnectedWeb3Wallet,
+  saveOtpChallenge,
   setUserPassword,
+  setUserWithdrawPin,
   toggleControl,
   updatePlanConfig,
   updatePlanOrderStatus,
+  updateTelegramUsername,
   updateTreasuryTxStatus,
   updateUserFields,
   updateVaultConfig,
   type StoredPasswordRecord,
 } from './store.ts';
 
+const RUNTIME_EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getFirebaseProjectId(): string {
+  try {
+    const configPath = new URL('../firebase-applet-config.json', import.meta.url);
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return (parsed.projectId || '').trim();
+  } catch {
+    return (process.env.FIREBASE_PROJECT_ID || '').trim();
+  }
+}
+
+function getFirebaseVerifierAuth() {
+  const projectId = getFirebaseProjectId();
+  const app = getAdminApps().length
+    ? getAdminApp()
+    : initAdminApp(projectId ? { projectId } : undefined);
+  return getFirebaseAdminAuth(app);
+}
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
   process.env.exchang_SESSION_SECRET ||
-  crypto
-    .createHash('sha256')
-    .update(
-      process.env.VERCEL_PROJECT_ID ||
-        process.env.ADMIN_PASSCODE ||
-        process.env.exchang_ADMIN_PASSWORD ||
-        'cryptohub-exchange-session-secret-v1'
-    )
-    .digest('hex');
+  (process.env.VERCEL_PROJECT_ID || process.env.ADMIN_PASSCODE || process.env.exchang_ADMIN_PASSWORD
+    ? crypto
+        .createHash('sha256')
+        .update(
+          process.env.VERCEL_PROJECT_ID ||
+            process.env.ADMIN_PASSCODE ||
+            process.env.exchang_ADMIN_PASSWORD ||
+            RUNTIME_EPHEMERAL_SECRET
+        )
+        .digest('hex')
+    : RUNTIME_EPHEMERAL_SECRET);
 
 function getConfiguredAdminEnv() {
   const email = (process.env.ADMIN_EMAIL || process.env.exchang_ADMIN_EMAIL || '')
@@ -69,7 +121,7 @@ function getConfiguredAdminEnv() {
 }
 
 interface SessionPayload {
-  role: 'admin' | 'user';
+  role: 'admin' | 'user' | 'pending-verify';
   sub: string;
   email: string;
   exp: number;
@@ -77,11 +129,14 @@ interface SessionPayload {
 }
 
 function nowStamp(): string {
-  return `Today ${new Date().toLocaleTimeString('en-US', {
+  const now = new Date();
+  const datePart = now.toISOString().slice(0, 10);
+  const timePart = now.toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  })}`;
+  });
+  return `${datePart} ${timePart}`;
 }
 
 async function addAudit(
@@ -102,14 +157,14 @@ async function addAudit(
   });
 }
 
-function hashPassword(password: string, salt?: string): StoredPasswordRecord {
+function hashSecret(secret: string, salt?: string): StoredPasswordRecord {
   const actualSalt = salt || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, actualSalt, 64).toString('hex');
+  const derived = crypto.scryptSync(secret, actualSalt, 64).toString('hex');
   return { salt: actualSalt, hash: derived };
 }
 
-function verifyPasswordHash(password: string, record: StoredPasswordRecord): boolean {
-  const derived = crypto.scryptSync(password, record.salt, 64);
+function verifySecretHash(secret: string, record: StoredPasswordRecord): boolean {
+  const derived = crypto.scryptSync(secret, record.salt, 64);
   const expected = Buffer.from(record.hash, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
@@ -197,6 +252,13 @@ const requireUser = asyncHandler(async (req: Request, res: Response, next: NextF
     res.status(401).json({ error: 'Account not found. Please sign in again.' });
     return;
   }
+  if (user.emailVerified === false) {
+    res.status(403).json({
+      code: 'EMAIL_NOT_VERIFIED',
+      error: 'Please verify your email address before accessing protected account features.',
+    });
+    return;
+  }
   res.locals.session = session;
   res.locals.user = user;
   next();
@@ -217,6 +279,17 @@ function toAuthProfile(u: AdminUser): AuthUserProfile {
     joinedAt: u.joinedAt,
     kycDocType: u.kycDocType,
     kycDocNumber: u.kycDocNumber,
+    profileAvatar: u.profileAvatar,
+    kycSelfieImage: u.kycSelfieImage,
+    kycIdFrontImage: u.kycIdFrontImage,
+    kycIdBackImage: u.kycIdBackImage,
+    savedWallets: u.savedWallets,
+    hasWithdrawPin: Boolean(u.hasWithdrawPin),
+    twoFactorEnabled: u.twoFactorEnabled !== false,
+    firebaseUid: u.firebaseUid,
+    emailVerified: u.emailVerified !== false,
+    web3WalletAddress: u.web3WalletAddress,
+    web3ChainName: u.web3ChainName,
   };
 }
 
@@ -224,9 +297,244 @@ function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return email;
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}${'*'.repeat(Math.max(2, local.length - visible.length))}@${domain}`;
+}
+
+function isSafeImageDataUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.length > 1_400_000) return false;
+  return /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(value.trim());
+}
+
+async function issueAndDeliverOtp(params: {
+  email: string;
+  purpose: 'signup' | 'login';
+  recipientName?: string;
+}): Promise<
+  | {
+      ok: true;
+      challengeId: string;
+      maskedEmail: string;
+      delivery: 'email' | 'preview';
+      previewCode?: string;
+      deliveryNote?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    }
+> {
+  const code = String(crypto.randomInt(100000, 999999));
+  const challengeId = `otp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const hashed = hashSecret(code);
+  await saveOtpChallenge({
+    id: challengeId,
+    email: params.email,
+    purpose: params.purpose,
+    salt: hashed.salt,
+    hash: hashed.hash,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+    attempts: 0,
+  });
+
+  const emailConfigured = isEmailConfigured();
+  if (emailConfigured) {
+    const sentRes = await sendOtpEmail({
+      to: params.email,
+      code,
+      purpose: params.purpose,
+      recipientName: params.recipientName,
+    });
+    if (sentRes.sent) {
+      return {
+        ok: true,
+        challengeId,
+        maskedEmail: maskEmail(params.email),
+        delivery: 'email',
+      };
+    }
+    if (sentRes.sandboxRestricted) {
+      return {
+        ok: true,
+        challengeId,
+        maskedEmail: maskEmail(params.email),
+        delivery: 'preview',
+        previewCode: code,
+        deliveryNote:
+          'Resend testing sender only delivers emails to changyoirlife00@gmail.com until a verified domain (SMTP_FROM_EMAIL) or Gmail SMTP is set. Use this code to complete 2FA.',
+      };
+    }
+    await deleteOtpChallenge(challengeId);
+    return {
+      ok: false,
+      error: `Email 2FA could not be sent (${sentRes.reason || 'SMTP delivery error'}). Verify SMTP_USER and App Password.`,
+    };
+  }
+
+  return {
+    ok: true,
+    challengeId,
+    maskedEmail: maskEmail(params.email),
+    delivery: 'preview',
+    previewCode: code,
+  };
+}
+
+async function verifyOtpSubmission(params: {
+  challengeId: string;
+  email: string;
+  purpose: 'signup' | 'login';
+  otpCode: string;
+}): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const challenge = await getOtpChallenge(params.challengeId);
+  if (!challenge) {
+    return { ok: false, status: 400, error: '2FA verification session expired. Please request a new code.' };
+  }
+  if (challenge.email !== params.email || challenge.purpose !== params.purpose) {
+    return { ok: false, status: 400, error: '2FA verification challenge does not match this account.' };
+  }
+  if (Date.now() > challenge.expiresAt) {
+    await deleteOtpChallenge(challenge.id);
+    return { ok: false, status: 400, error: '2FA verification code expired. Please request a new code.' };
+  }
+  if (challenge.attempts >= 5) {
+    await deleteOtpChallenge(challenge.id);
+    return { ok: false, status: 429, error: 'Too many invalid 2FA attempts. Request a fresh code.' };
+  }
+
+  const cleanCode = params.otpCode.trim();
+  if (!/^\d{6}$/.test(cleanCode) || !verifySecretHash(cleanCode, { salt: challenge.salt, hash: challenge.hash })) {
+    await incrementOtpAttempts(challenge.id);
+    return { ok: false, status: 401, error: 'Invalid 6-digit 2FA verification code.' };
+  }
+
+  await deleteOtpChallenge(challenge.id);
+  return { ok: true };
+}
+
+const VERIFY_LINK_COOLDOWN_MS = 60 * 1000;
+const VERIFY_LINK_WINDOW_MS = 15 * 60 * 1000;
+const VERIFY_LINK_MAX_PER_WINDOW = 5;
+const verifyLinkRateMap = new Map<string, { lastSentAt: number; timestamps: number[] }>();
+
+function getVerifyLinkRateLimit(email: string) {
+  const key = email.trim().toLowerCase();
+  const now = Date.now();
+  const entry = verifyLinkRateMap.get(key);
+  if (!entry) {
+    return {
+      cooldownRemaining: 0,
+      attemptsInWindow: 0,
+      maxAttempts: VERIFY_LINK_MAX_PER_WINDOW,
+      rateLimited: false,
+      windowResetSeconds: 0,
+    };
+  }
+  const recent = entry.timestamps.filter((t) => now - t < VERIFY_LINK_WINDOW_MS);
+  if (recent.length !== entry.timestamps.length) {
+    entry.timestamps = recent;
+  }
+  const cooldownRemaining = entry.lastSentAt
+    ? Math.max(0, Math.ceil((entry.lastSentAt + VERIFY_LINK_COOLDOWN_MS - now) / 1000))
+    : 0;
+  const rateLimited = recent.length >= VERIFY_LINK_MAX_PER_WINDOW;
+  const oldest = recent[0] ?? now;
+  const windowResetSeconds = rateLimited
+    ? Math.max(1, Math.ceil((oldest + VERIFY_LINK_WINDOW_MS - now) / 1000))
+    : 0;
+  return {
+    cooldownRemaining,
+    attemptsInWindow: recent.length,
+    maxAttempts: VERIFY_LINK_MAX_PER_WINDOW,
+    rateLimited,
+    windowResetSeconds,
+  };
+}
+
+function recordVerifyLinkSend(email: string) {
+  const key = email.trim().toLowerCase();
+  const now = Date.now();
+  const prev = verifyLinkRateMap.get(key);
+  const recent = prev ? prev.timestamps.filter((t) => now - t < VERIFY_LINK_WINDOW_MS) : [];
+  recent.push(now);
+  verifyLinkRateMap.set(key, { lastSentAt: now, timestamps: recent });
+  return getVerifyLinkRateLimit(key);
+}
+
+function getAppOrigin(req: Request, bodyOrigin?: unknown): string {
+  const rawBodyOrigin = typeof bodyOrigin === 'string' ? bodyOrigin.trim().replace(/\/+$/, '') : '';
+  if (/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(rawBodyOrigin)) {
+    return rawBodyOrigin;
+  }
+  const headerOrigin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(headerOrigin)) {
+    return headerOrigin;
+  }
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (forwardedHost) {
+    const proto =
+      forwardedProto ||
+      (forwardedHost.startsWith('localhost') || forwardedHost.startsWith('127.0.0.1') ? 'http' : 'https');
+    return `${proto}://${forwardedHost}`;
+  }
+  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl.startsWith('http://') || envUrl.startsWith('https://')) return envUrl;
+  return 'http://localhost:3000';
+}
+
+async function issueAndSendVerificationLink(params: {
+  user: AdminUser;
+  origin: string;
+}): Promise<{ sent: boolean; reason?: string }> {
+  const linkId = `vlink-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const rawSecret = crypto.randomBytes(24).toString('base64url');
+  const hashed = hashSecret(rawSecret);
+
+  await saveOtpChallenge({
+    id: linkId,
+    email: params.user.email,
+    purpose: 'verify-link',
+    salt: hashed.salt,
+    hash: hashed.hash,
+    expiresAt: Date.now() + 30 * 60 * 1000,
+    attempts: 0,
+  });
+
+  const vtoken = `${linkId}.${rawSecret}`;
+  const verificationUrl = `${params.origin}/verify-email?vtoken=${encodeURIComponent(vtoken)}`;
+
+  const sentRes = await sendVerificationLinkEmail({
+    to: params.user.email,
+    verificationUrl,
+    recipientName: params.user.name,
+  });
+  if (!sentRes.sent) {
+    await deleteOtpChallenge(linkId);
+    return { sent: false, reason: sentRes.reason };
+  }
+  recordVerifyLinkSend(params.user.email);
+  return { sent: true };
+}
+
 export function createApiApp() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '6mb' }));
+
+  // ==================== LIVE MARKETS (COINMARKETCAP PROXY) ====================
+  app.get(
+    '/api/markets/live',
+    asyncHandler(async (_req, res) => {
+      const snapshot = await getLiveMarketSnapshot();
+      res.json(snapshot);
+    })
+  );
 
   // ==================== PUBLIC CONFIG ====================
   app.get(
@@ -237,6 +545,9 @@ export function createApiApp() {
         plans: config.plans,
         vaults: config.vaults,
         platformControls: config.platformControls,
+        telegramUsername: config.telegramUsername,
+        supportEmail: getSupportInboxAddress(),
+        emailConfigured: isEmailConfigured(),
         storageMode: storage.mode,
       });
     })
@@ -263,15 +574,239 @@ export function createApiApp() {
     })
   );
 
-  // ==================== USER AUTH & PLAN PURCHASE ====================
+  app.get(
+    '/api/health/email',
+    asyncHandler(async (_req, res) => {
+      const status = await verifyEmailTransport();
+      res.status(status.configured && !status.verified ? 502 : 200).json(status);
+    })
+  );
+
+  // ==================== FIREBASE AUTHENTICATION & EMAIL VERIFICATION ====================
   app.post(
-    '/api/auth/signup',
+    '/api/auth/firebase/register-profile',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const idToken = String(body.idToken ?? '').trim();
+      const name = String(body.name ?? '').trim();
+      const phone = String(body.phone ?? '').trim();
+      const country = String(body.country ?? '').trim();
+
+      if (!idToken) {
+        res.status(401).json({ error: 'Firebase authentication token is required.' });
+        return;
+      }
+
+      let decoded;
+      try {
+        decoded = await getFirebaseVerifierAuth().verifyIdToken(idToken);
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired Firebase authentication token.' });
+        return;
+      }
+
+      const email = String(decoded.email || '').trim().toLowerCase();
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'A valid verified email address is required.' });
+        return;
+      }
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Please enter your full name.' });
+        return;
+      }
+      if (phone.length < 7) {
+        res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+        return;
+      }
+      if (!country || country.toLowerCase() === 'other') {
+        res.status(400).json({ error: 'Please select your country from the list.' });
+        return;
+      }
+
+      const emailVerified = decoded.email_verified === true;
+      let user =
+        (await findUserByFirebaseUid(decoded.uid)) ?? (await findUserByEmail(email));
+
+      if (!user) {
+        const uid = await generateUniqueUid();
+        user = {
+          id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          uid,
+          firebaseUid: decoded.uid,
+          emailVerified,
+          name,
+          email,
+          phone,
+          country,
+          planId: 'starter',
+          kycStatus: 'pending',
+          accountStatus: 'active',
+          usdtBalance: 0,
+          volume30d: 0,
+          riskScore: 'Low',
+          joinedAt: new Date().toISOString().slice(0, 10),
+          lastActive: emailVerified ? 'Just now' : 'Pending email verification',
+          twoFactorEnabled: true,
+          hasWithdrawPin: false,
+        };
+        await createUser(user);
+        await addAudit(
+          'Registration',
+          'Users',
+          `Registered via Firebase Auth (${email} · ${emailVerified ? 'Verified' : 'Awaiting verification'})`,
+          `${user.uid} · ${user.name}`,
+          'info'
+        );
+      } else {
+        user =
+          (await updateUserFields(user.id, {
+            firebaseUid: decoded.uid,
+            emailVerified: user.emailVerified === true || emailVerified,
+            name,
+            phone,
+            country,
+          })) ?? user;
+      }
+
+      res.status(201).json({
+        ok: true,
+        uid: user.uid,
+        emailVerified: Boolean(user.emailVerified),
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/firebase/session',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const idToken = String(body.idToken ?? '').trim();
+      if (!idToken) {
+        res.status(401).json({ error: 'Firebase authentication token is required.' });
+        return;
+      }
+
+      let decoded;
+      try {
+        decoded = await getFirebaseVerifierAuth().verifyIdToken(idToken);
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired Firebase authentication token.' });
+        return;
+      }
+
+      const email = String(decoded.email || '').trim().toLowerCase();
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Firebase account email is missing or invalid.' });
+        return;
+      }
+
+      // Strict server-side enforcement: unverified users CANNOT receive a dashboard session
+      if (decoded.email_verified !== true) {
+        res.status(403).json({
+          code: 'EMAIL_NOT_VERIFIED',
+          error:
+            'Your email address has not been verified yet. Please click the Firebase verification link sent to your inbox.',
+        });
+        return;
+      }
+
+      let user =
+        (await findUserByFirebaseUid(decoded.uid)) ?? (await findUserByEmail(email));
+
+      if (!user) {
+        const uid = await generateUniqueUid();
+        const fallbackName = String(decoded.name || email.split('@')[0] || 'CryptoHub Trader').trim();
+        user = {
+          id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          uid,
+          firebaseUid: decoded.uid,
+          emailVerified: true,
+          name: fallbackName,
+          email,
+          phone: 'Not provided',
+          country: 'United Arab Emirates',
+          planId: 'starter',
+          kycStatus: 'pending',
+          accountStatus: 'active',
+          usdtBalance: 0,
+          volume30d: 0,
+          riskScore: 'Low',
+          joinedAt: new Date().toISOString().slice(0, 10),
+          lastActive: 'Just now',
+          twoFactorEnabled: true,
+          hasWithdrawPin: false,
+        };
+        await createUser(user);
+        await addAudit(
+          'Registration',
+          'Users',
+          `Verified Firebase user initialized (${email})`,
+          `${user.uid} · ${user.name}`,
+          'info'
+        );
+      } else {
+        if (user.accountStatus === 'frozen') {
+          res.status(403).json({
+            error: 'Account is temporarily frozen by Compliance. Contact support.',
+          });
+          return;
+        }
+        const wasVerified = user.emailVerified === true;
+        user =
+          (await updateUserFields(user.id, {
+            firebaseUid: decoded.uid,
+            emailVerified: true,
+            lastActive: 'Just now',
+          })) ?? { ...user, firebaseUid: decoded.uid, emailVerified: true };
+        if (!wasVerified) {
+          await addAudit(
+            user.name,
+            'Users',
+            `Email address verified via Firebase Auth (${email})`,
+            `${user.uid} · Verified`,
+            'info'
+          );
+        }
+      }
+
+      const pin = await getUserWithdrawPin(user.id);
+      const enriched: AdminUser = {
+        ...user,
+        emailVerified: true,
+        hasWithdrawPin: Boolean(pin || user.hasWithdrawPin),
+      };
+      const profile = toAuthProfile(enriched);
+      const token = signSession({
+        role: 'user',
+        sub: enriched.id,
+        email: enriched.email,
+        profile,
+      });
+
+      const [orders, transactions, supportTickets] = await Promise.all([
+        listPlanOrders(enriched.id),
+        listTreasuryTxs(enriched.uid),
+        listSupportTickets(enriched.id),
+      ]);
+
+      res.json({
+        token,
+        user: profile,
+        orders,
+        transactions,
+        supportTickets,
+      });
+    })
+  );
+
+  // ==================== USER AUTH WITH 2FA ====================
+  app.post(
+    '/api/auth/signup/request-otp',
     asyncHandler(async (req, res) => {
       const body = (req.body || {}) as Record<string, unknown>;
       const name = String(body.name ?? '').trim();
       const email = String(body.email ?? '').trim().toLowerCase();
       const phone = String(body.phone ?? '').trim();
-      const country = String(body.country ?? '').trim() || 'United Arab Emirates';
       const password = String(body.password ?? '');
 
       if (name.length < 2) {
@@ -297,11 +832,80 @@ export function createApiApp() {
         return;
       }
 
-      const existingCount = await countUsers();
-      const nextNum = 10550 + existingCount;
+      const challenge = await issueAndDeliverOtp({
+        email,
+        purpose: 'signup',
+        recipientName: name,
+      });
+      if (!challenge.ok) {
+        res.status(502).json({ error: challenge.error });
+        return;
+      }
+      res.json({
+        requires2fa: true,
+        challengeId: challenge.challengeId,
+        maskedEmail: challenge.maskedEmail,
+        delivery: challenge.delivery,
+        ...(challenge.previewCode ? { previewCode: challenge.previewCode } : {}),
+        ...(challenge.deliveryNote ? { deliveryNote: challenge.deliveryNote } : {}),
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/signup',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const name = String(body.name ?? '').trim();
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const phone = String(body.phone ?? '').trim();
+      const country = String(body.country ?? '').trim();
+      const password = String(body.password ?? '');
+      const challengeId = String(body.challengeId ?? '').trim();
+      const otpCode = String(body.otpCode ?? '').trim();
+
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Please enter your full name.' });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (phone.length < 7) {
+        res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+        return;
+      }
+      if (!country || country.toLowerCase() === 'other') {
+        res.status(400).json({ error: 'Please select your country from the list.' });
+        return;
+      }
+      if (password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters.' });
+        return;
+      }
+
+      const otpCheck = await verifyOtpSubmission({
+        challengeId,
+        email,
+        purpose: 'signup',
+        otpCode,
+      });
+      if (!otpCheck.ok) {
+        res.status(otpCheck.status).json({ error: otpCheck.error });
+        return;
+      }
+
+      const existing = await findUserByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+        return;
+      }
+
+      const uid = await generateUniqueUid();
       const newUser: AdminUser = {
-        id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        uid: `UID-${nextNum}`,
+        id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        uid,
         name,
         email,
         phone,
@@ -314,13 +918,15 @@ export function createApiApp() {
         riskScore: 'Low',
         joinedAt: new Date().toISOString().slice(0, 10),
         lastActive: 'Just now',
+        twoFactorEnabled: true,
+        hasWithdrawPin: false,
       };
 
-      await createUser(newUser, hashPassword(password));
+      await createUser(newUser, hashSecret(password));
       await addAudit(
         'Registration',
         'Users',
-        `New trader registered (${email} · ${phone})`,
+        `New 2FA-verified trader registered (${email} · ${phone})`,
         `${newUser.uid} · ${newUser.name}`,
         'info'
       );
@@ -332,6 +938,361 @@ export function createApiApp() {
         user: profile,
         orders: [],
         transactions: [],
+        supportTickets: [],
+      });
+    })
+  );
+
+  // ==================== BRANDED LINK VERIFICATION AUTH ====================
+  app.post(
+    '/api/auth/register',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const name = String(body.name ?? '').trim();
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const phone = String(body.phone ?? '').trim();
+      const country = String(body.country ?? '').trim();
+      const password = String(body.password ?? '');
+
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Please enter your full legal name.' });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please enter a valid email address (Gmail, Outlook, Yahoo, or work email).' });
+        return;
+      }
+      if (phone.length < 7) {
+        res.status(400).json({ error: 'Please enter a valid phone number with country code.' });
+        return;
+      }
+      if (!country || country.toLowerCase() === 'other') {
+        res.status(400).json({ error: 'Please select your country from the list.' });
+        return;
+      }
+      if (password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters.' });
+        return;
+      }
+
+      const existing = await findUserByEmail(email);
+      if (existing) {
+        res.status(409).json({
+          error:
+            existing.emailVerified === false
+              ? 'An account with this email is already awaiting verification. Please sign in to resend your verification link.'
+              : 'An account with this email already exists. Please sign in.',
+        });
+        return;
+      }
+
+      const uid = await generateUniqueUid();
+      const newUser: AdminUser = {
+        id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        uid,
+        emailVerified: false,
+        name,
+        email,
+        phone,
+        country,
+        planId: 'starter',
+        kycStatus: 'pending',
+        accountStatus: 'active',
+        usdtBalance: 0,
+        volume30d: 0,
+        riskScore: 'Low',
+        joinedAt: new Date().toISOString().slice(0, 10),
+        lastActive: 'Pending email verification',
+        twoFactorEnabled: true,
+        hasWithdrawPin: false,
+      };
+
+      await createUser(newUser, hashSecret(password));
+      const origin = getAppOrigin(req, body.origin);
+      const delivery = await issueAndSendVerificationLink({ user: newUser, origin });
+
+      if (!delivery.sent) {
+        await deleteUserById(newUser.id);
+        res.status(502).json({
+          error: `Unable to send verification email (${delivery.reason || 'SMTP delivery error'}). Please check email settings and try again.`,
+        });
+        return;
+      }
+
+      await addAudit(
+        'Registration',
+        'Users',
+        `Registered & sent branded verification link (${email})`,
+        `${newUser.uid} · ${newUser.name}`,
+        'info'
+      );
+
+      const pendingToken = signSession(
+        { role: 'pending-verify', sub: newUser.id, email: newUser.email },
+        2 * 60 * 60 * 1000
+      );
+      const rateLimit = getVerifyLinkRateLimit(newUser.email);
+
+      res.status(201).json({
+        ok: true,
+        email: newUser.email,
+        maskedEmail: maskEmail(newUser.email),
+        pendingToken,
+        rateLimit,
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/verify-email-link',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const vtoken = String(body.vtoken ?? '').trim();
+      const dotIdx = vtoken.indexOf('.');
+      if (!vtoken || dotIdx <= 0 || dotIdx >= vtoken.length - 1) {
+        res.status(400).json({
+          status: 'invalid',
+          message: 'This verification link is invalid or malformed. Please request a fresh verification link.',
+        });
+        return;
+      }
+
+      const linkId = vtoken.slice(0, dotIdx);
+      const rawSecret = vtoken.slice(dotIdx + 1);
+      const challenge = await getOtpChallenge(linkId);
+
+      if (!challenge || challenge.purpose !== 'verify-link') {
+        res.status(400).json({
+          status: 'invalid',
+          message:
+            'This verification link is invalid or has already been used. If you already verified your email, sign in to access your dashboard.',
+        });
+        return;
+      }
+
+      if (Date.now() > challenge.expiresAt) {
+        await deleteOtpChallenge(challenge.id);
+        res.status(400).json({
+          status: 'expired',
+          email: challenge.email,
+          message:
+            'This verification link has expired (30-minute limit). Please request a new verification email.',
+        });
+        return;
+      }
+
+      if (!verifySecretHash(rawSecret, { salt: challenge.salt, hash: challenge.hash })) {
+        await incrementOtpAttempts(challenge.id);
+        res.status(400).json({
+          status: 'invalid',
+          email: challenge.email,
+          message: 'This verification link is invalid or corrupted. Please request a new verification email.',
+        });
+        return;
+      }
+
+      const user = await findUserByEmail(challenge.email);
+      if (!user) {
+        await deleteOtpChallenge(challenge.id);
+        res.status(404).json({
+          status: 'invalid',
+          message: 'No account found for this verification link. Please register again.',
+        });
+        return;
+      }
+
+      await deleteOtpChallenge(challenge.id);
+
+      if (user.accountStatus === 'frozen') {
+        res.status(403).json({
+          status: 'error',
+          email: user.email,
+          message: 'Account is temporarily frozen by Compliance. Contact support.',
+        });
+        return;
+      }
+
+      const updatedUser =
+        (await updateUserFields(user.id, {
+          emailVerified: true,
+          lastActive: 'Just now',
+        })) ?? { ...user, emailVerified: true };
+
+      await addAudit(
+        updatedUser.name,
+        'Users',
+        `Email address verified via CryptoHub link (${updatedUser.email})`,
+        `${updatedUser.uid} · Verified`,
+        'info'
+      );
+
+      const pin = await getUserWithdrawPin(updatedUser.id);
+      const enriched: AdminUser = {
+        ...updatedUser,
+        emailVerified: true,
+        hasWithdrawPin: Boolean(pin || updatedUser.hasWithdrawPin),
+      };
+      const profile = toAuthProfile(enriched);
+      const token = signSession({
+        role: 'user',
+        sub: enriched.id,
+        email: enriched.email,
+        profile,
+      });
+
+      const [orders, transactions, supportTickets] = await Promise.all([
+        listPlanOrders(enriched.id),
+        listTreasuryTxs(enriched.uid),
+        listSupportTickets(enriched.id),
+      ]);
+
+      res.json({
+        status: 'verified',
+        email: enriched.email,
+        message: 'Your email address has been verified and confirmed.',
+        token,
+        user: profile,
+        orders,
+        transactions,
+        supportTickets,
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/resend-verification-link',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const pendingToken = String(body.pendingToken ?? '').trim();
+      if (!pendingToken) {
+        res.status(401).json({
+          error: 'Please sign in with your email and password first so we can resend your verification link.',
+        });
+        return;
+      }
+
+      const pendingSession = verifySession(pendingToken);
+      if (!pendingSession || pendingSession.role !== 'pending-verify') {
+        res.status(401).json({
+          error: 'Your pending verification session expired. Please sign in with your email and password to resend.',
+        });
+        return;
+      }
+
+      const user = await findUserById(pendingSession.sub);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found. Please create an account.' });
+        return;
+      }
+      if (user.emailVerified !== false) {
+        res.status(409).json({
+          code: 'ALREADY_VERIFIED',
+          error: 'Your email is already verified.',
+        });
+        return;
+      }
+
+      const rl = getVerifyLinkRateLimit(user.email);
+      if (rl.rateLimited) {
+        res.status(429).json({
+          rateLimit: rl,
+          error: `Verification resend limit reached (${rl.maxAttempts} emails per 15 minutes). Please wait ${Math.ceil(
+            rl.windowResetSeconds / 60
+          )} minute(s).`,
+        });
+        return;
+      }
+      if (rl.cooldownRemaining > 0) {
+        res.status(429).json({
+          rateLimit: rl,
+          error: `Please wait ${rl.cooldownRemaining} seconds before requesting another verification email.`,
+        });
+        return;
+      }
+
+      const origin = getAppOrigin(req, body.origin);
+      const delivery = await issueAndSendVerificationLink({ user, origin });
+      if (!delivery.sent) {
+        res.status(502).json({
+          error: `Unable to send verification email (${delivery.reason || 'SMTP error'}).`,
+        });
+        return;
+      }
+
+      const updatedRl = getVerifyLinkRateLimit(user.email);
+      res.json({
+        ok: true,
+        maskedEmail: maskEmail(user.email),
+        rateLimit: updatedRl,
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/verification-status',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const pendingToken = String(body.pendingToken ?? '').trim();
+      if (!pendingToken) {
+        res.json({ hasUser: false, emailVerified: false });
+        return;
+      }
+
+      const pendingSession = verifySession(pendingToken);
+      if (!pendingSession || pendingSession.role !== 'pending-verify') {
+        res.json({ hasUser: false, emailVerified: false });
+        return;
+      }
+
+      const user = await findUserById(pendingSession.sub);
+      if (!user) {
+        res.json({ hasUser: false, emailVerified: false });
+        return;
+      }
+
+      if (user.emailVerified === false) {
+        res.json({
+          hasUser: true,
+          emailVerified: false,
+          email: user.email,
+          rateLimit: getVerifyLinkRateLimit(user.email),
+        });
+        return;
+      }
+
+      if (user.accountStatus === 'frozen') {
+        res.status(403).json({ error: 'Account is temporarily frozen by Compliance.' });
+        return;
+      }
+
+      const pin = await getUserWithdrawPin(user.id);
+      const enriched: AdminUser = {
+        ...user,
+        emailVerified: true,
+        hasWithdrawPin: Boolean(pin || user.hasWithdrawPin),
+      };
+      const profile = toAuthProfile(enriched);
+      const token = signSession({
+        role: 'user',
+        sub: enriched.id,
+        email: enriched.email,
+        profile,
+      });
+      const [orders, transactions, supportTickets] = await Promise.all([
+        listPlanOrders(enriched.id),
+        listTreasuryTxs(enriched.uid),
+        listSupportTickets(enriched.id),
+      ]);
+
+      res.json({
+        hasUser: true,
+        emailVerified: true,
+        email: enriched.email,
+        token,
+        user: profile,
+        orders,
+        transactions,
+        supportTickets,
       });
     })
   );
@@ -350,7 +1311,7 @@ export function createApiApp() {
 
       const user = await findUserByEmail(email);
       const cred = user ? await getUserPassword(user.id) : null;
-      if (!user || !cred || !verifyPasswordHash(password, cred)) {
+      if (!user || !cred || !verifySecretHash(password, cred)) {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
@@ -358,8 +1319,90 @@ export function createApiApp() {
         res.status(403).json({ error: 'Account is temporarily frozen by Compliance. Contact support.' });
         return;
       }
+      if (user.emailVerified === false) {
+        const pendingToken = signSession(
+          { role: 'pending-verify', sub: user.id, email: user.email },
+          2 * 60 * 60 * 1000
+        );
+        res.status(403).json({
+          code: 'EMAIL_NOT_VERIFIED',
+          email: user.email,
+          pendingToken,
+          rateLimit: getVerifyLinkRateLimit(user.email),
+          error:
+            'Your email address has not been verified yet. Please click the Verify Your Email button sent to your inbox.',
+        });
+        return;
+      }
 
-      const updatedUser = (await updateUserFields(user.id, { lastActive: 'Just now' })) ?? user;
+      const updatedUser =
+        (await updateUserFields(user.id, { lastActive: 'Just now' })) ?? user;
+      const pin = await getUserWithdrawPin(updatedUser.id);
+      const enriched: AdminUser = {
+        ...updatedUser,
+        emailVerified: true,
+        hasWithdrawPin: Boolean(pin || updatedUser.hasWithdrawPin),
+      };
+      const profile = toAuthProfile(enriched);
+      const token = signSession({
+        role: 'user',
+        sub: enriched.id,
+        email: enriched.email,
+        profile,
+      });
+
+      const [orders, transactions, supportTickets] = await Promise.all([
+        listPlanOrders(enriched.id),
+        listTreasuryTxs(enriched.uid),
+        listSupportTickets(enriched.id),
+      ]);
+
+      res.json({
+        token,
+        user: profile,
+        orders,
+        transactions,
+        supportTickets,
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/login/verify-2fa',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const challengeId = String(body.challengeId ?? '').trim();
+      const otpCode = String(body.otpCode ?? '').trim();
+
+      if (!isValidEmail(email) || !challengeId) {
+        res.status(400).json({ error: 'Invalid 2FA verification request.' });
+        return;
+      }
+
+      const otpCheck = await verifyOtpSubmission({
+        challengeId,
+        email,
+        purpose: 'login',
+        otpCode,
+      });
+      if (!otpCheck.ok) {
+        res.status(otpCheck.status).json({ error: otpCheck.error });
+        return;
+      }
+
+      const user = await findUserByEmail(email);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (user.accountStatus === 'frozen') {
+        res.status(403).json({ error: 'Account is temporarily frozen by Compliance.' });
+        return;
+      }
+
+      const updatedUser =
+        (await updateUserFields(user.id, { lastActive: 'Just now', twoFactorEnabled: true })) ?? user;
       const profile = toAuthProfile(updatedUser);
       const token = signSession({
         role: 'user',
@@ -367,15 +1410,58 @@ export function createApiApp() {
         email: updatedUser.email,
         profile,
       });
-      const [orders, transactions] = await Promise.all([
+
+      const [orders, transactions, supportTickets] = await Promise.all([
         listPlanOrders(updatedUser.id),
         listTreasuryTxs(updatedUser.uid),
+        listSupportTickets(updatedUser.id),
       ]);
+
       res.json({
         token,
         user: profile,
         orders,
         transactions,
+        supportTickets,
+      });
+    })
+  );
+
+  app.post(
+    '/api/auth/resend-otp',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const purpose = body.purpose === 'login' ? 'login' : 'signup';
+      const name = String(body.name ?? '').trim();
+
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Valid email is required.' });
+        return;
+      }
+
+      const user = purpose === 'login' ? await findUserByEmail(email) : null;
+      if (purpose === 'login' && !user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const challenge = await issueAndDeliverOtp({
+        email,
+        purpose,
+        recipientName: user?.name || name || 'Trader',
+      });
+      if (!challenge.ok) {
+        res.status(502).json({ error: challenge.error });
+        return;
+      }
+      res.json({
+        requires2fa: true,
+        challengeId: challenge.challengeId,
+        maskedEmail: challenge.maskedEmail,
+        delivery: challenge.delivery,
+        ...(challenge.previewCode ? { previewCode: challenge.previewCode } : {}),
+        ...(challenge.deliveryNote ? { deliveryNote: challenge.deliveryNote } : {}),
       });
     })
   );
@@ -385,18 +1471,26 @@ export function createApiApp() {
     requireUser,
     asyncHandler(async (_req, res) => {
       const user = res.locals.user as AdminUser;
-      const [orders, transactions] = await Promise.all([
+      const pin = await getUserWithdrawPin(user.id);
+      const enriched: AdminUser = {
+        ...user,
+        hasWithdrawPin: Boolean(pin || user.hasWithdrawPin),
+      };
+      const [orders, transactions, supportTickets] = await Promise.all([
         listPlanOrders(user.id),
         listTreasuryTxs(user.uid),
+        listSupportTickets(user.id),
       ]);
       res.json({
-        user: toAuthProfile(user),
+        user: toAuthProfile(enriched),
         orders,
         transactions,
+        supportTickets,
       });
     })
   );
 
+  // ==================== PLANS & CASHBACK OFFER ====================
   app.post(
     '/api/plans/purchase',
     requireUser,
@@ -435,16 +1529,15 @@ export function createApiApp() {
         'USDT TRC-20',
         'Bitcoin (BTC)',
         'USDT ERC-20',
-        'Bank Wire',
         'Desk Balance',
       ];
       if (!allowedMethods.includes(paymentMethod)) {
-        res.status(400).json({ error: 'Invalid payment method.' });
+        res.status(400).json({ error: 'Only cryptocurrency channels or Desk Balance are accepted.' });
         return;
       }
 
       if (paymentMethod !== 'Desk Balance' && txReference.length < 4) {
-        res.status(400).json({ error: 'Please provide your payment transaction hash or wire reference.' });
+        res.status(400).json({ error: 'Please provide your blockchain transaction hash.' });
         return;
       }
 
@@ -453,16 +1546,20 @@ export function createApiApp() {
         return;
       }
 
+      const cashbackBonusUsd = amountUsd >= 10000 ? Number((amountUsd * 0.2).toFixed(2)) : 0;
+
       const isInstant = paymentMethod === 'Desk Balance';
       if (isInstant) {
         const updated = await updateUserFields(user.id, {
-          usdtBalance: Number((user.usdtBalance - amountUsd).toFixed(2)),
+          usdtBalance: Number((user.usdtBalance - amountUsd + cashbackBonusUsd).toFixed(2)),
           planId: plan.id,
         });
         if (updated) user = updated;
       }
 
       const orderId = `po-${Date.now().toString().slice(-5)}`;
+      const createdAtIso = new Date().toISOString();
+      const createdAt = nowStamp();
       const newOrder: PlanOrder = {
         id: orderId,
         userId: user.id,
@@ -474,11 +1571,13 @@ export function createApiApp() {
         planName: plan.name,
         dailyTargetRate: plan.dailyTargetRate,
         amountUsd,
+        ...(cashbackBonusUsd > 0 ? { cashbackBonusUsd } : {}),
         horizonDays,
         paymentMethod,
         txReference: isInstant ? `DESK-BAL-${orderId.toUpperCase()}` : txReference,
         status: isInstant ? 'active' : 'pending',
-        createdAt: nowStamp(),
+        createdAt,
+        createdAtIso,
       };
       await createPlanOrder(newOrder);
 
@@ -502,14 +1601,17 @@ export function createApiApp() {
           destination: `${plan.name} (${horizonDays}d) · ${walletRef} · TX: ${txReference}`,
           riskFlag: amountUsd >= 10000 ? 'Manual Review' : 'Clear',
           status: 'pending',
-          createdAt: nowStamp(),
+          createdAt,
+          createdAtIso,
         });
       }
 
       await addAudit(
         user.name,
         'Plans',
-        `${isInstant ? 'Activated' : 'Submitted purchase request for'} ${plan.name} ($${amountUsd.toLocaleString('en-US')}) via ${paymentMethod}`,
+        `${isInstant ? 'Activated' : 'Submitted purchase request for'} ${plan.name} ($${amountUsd.toLocaleString('en-US')}${
+          cashbackBonusUsd > 0 ? ` + $${cashbackBonusUsd.toLocaleString('en-US')} 20% cashback` : ''
+        }) via ${paymentMethod}`,
         `${user.uid} · ${orderId}`,
         isInstant ? 'info' : 'warning'
       );
@@ -521,6 +1623,7 @@ export function createApiApp() {
     })
   );
 
+  // ==================== DEPOSIT, SAVED WALLETS & WITHDRAWAL PIN ====================
   app.post(
     '/api/user/deposit',
     requireUser,
@@ -558,17 +1661,78 @@ export function createApiApp() {
         riskFlag: usdValue >= 10000 ? 'Manual Review' : 'Clear',
         status: 'pending',
         createdAt: nowStamp(),
+        createdAtIso: new Date().toISOString(),
       };
       await createTreasuryTx(tx);
       await addAudit(
         user.name,
         'Treasury',
-        `Submitted ${amount} ${asset} deposit for verification`,
+        `Submitted ${amount} ${asset} deposit for manual approval (max 24h)`,
         `${tx.id} · ${user.uid}`,
         'info'
       );
 
       res.status(201).json({ tx });
+    })
+  );
+
+  app.patch(
+    '/api/user/wallets',
+    requireUser,
+    asyncHandler(async (req, res) => {
+      const user = res.locals.user as AdminUser;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const usdtTrc20 = String(body.usdtTrc20 ?? '').trim().slice(0, 128);
+      const btcAddress = String(body.btcAddress ?? '').trim().slice(0, 128);
+      const usdtErc20 = String(body.usdtErc20 ?? '').trim().slice(0, 128);
+
+      const savedWallets: SavedUserWallets = {
+        usdtTrc20,
+        btcAddress,
+        usdtErc20,
+      };
+      const updatedUser = (await updateUserFields(user.id, { savedWallets })) ?? user;
+      await addAudit(
+        updatedUser.name,
+        'Users',
+        'Updated saved personal deposit/withdrawal wallet settings',
+        `${updatedUser.uid}`,
+        'info'
+      );
+      res.json({ user: toAuthProfile(updatedUser) });
+    })
+  );
+
+  app.post(
+    '/api/user/withdraw-pin',
+    requireUser,
+    asyncHandler(async (req, res) => {
+      const user = res.locals.user as AdminUser;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const pin = String(body.pin ?? '').trim();
+      const currentPassword = String(body.currentPassword ?? '');
+
+      if (!/^\d{4,6}$/.test(pin)) {
+        res.status(400).json({ error: 'Withdrawal PIN must be 4 to 6 numeric digits.' });
+        return;
+      }
+
+      const existingPwd = await getUserPassword(user.id);
+      if (existingPwd && !verifySecretHash(currentPassword, existingPwd)) {
+        res.status(401).json({ error: 'Account password is incorrect.' });
+        return;
+      }
+
+      await setUserWithdrawPin(user.id, hashSecret(pin));
+      const updatedUser = (await updateUserFields(user.id, { hasWithdrawPin: true })) ?? user;
+      await addAudit(
+        updatedUser.name,
+        'Users',
+        'Configured / updated Withdrawal Security PIN',
+        `${updatedUser.uid}`,
+        'info'
+      );
+      res.json({ ok: true, user: toAuthProfile(updatedUser) });
     })
   );
 
@@ -594,6 +1758,10 @@ export function createApiApp() {
         res.status(400).json({ error: 'Enter a valid phone number.' });
         return;
       }
+      if (country.toLowerCase() === 'other') {
+        res.status(400).json({ error: 'Select a valid country.' });
+        return;
+      }
 
       const patch: Partial<AdminUser> = {
         name,
@@ -603,16 +1771,53 @@ export function createApiApp() {
       if (kycDocType) patch.kycDocType = kycDocType;
       if (kycDocNumber) {
         patch.kycDocNumber = kycDocNumber;
-        if (user.kycStatus === 'rejected') {
-          patch.kycStatus = 'pending';
+      }
+
+      if (body.profileAvatar !== undefined) {
+        if (body.profileAvatar === '') {
+          patch.profileAvatar = '';
+        } else {
+          if (!isSafeImageDataUrl(body.profileAvatar)) {
+            res.status(400).json({ error: 'Profile picture format or size is invalid (max ~1MB JPEG/PNG).' });
+            return;
+          }
+          patch.profileAvatar = body.profileAvatar;
         }
+      }
+      if (body.kycSelfieImage !== undefined && body.kycSelfieImage !== '') {
+        if (!isSafeImageDataUrl(body.kycSelfieImage)) {
+          res.status(400).json({ error: 'Live selfie photo format or size is invalid (max ~1MB JPEG/PNG).' });
+          return;
+        }
+        patch.kycSelfieImage = body.kycSelfieImage;
+      }
+      if (body.kycIdFrontImage !== undefined && body.kycIdFrontImage !== '') {
+        if (!isSafeImageDataUrl(body.kycIdFrontImage)) {
+          res.status(400).json({ error: 'ID card front image format or size is invalid.' });
+          return;
+        }
+        patch.kycIdFrontImage = body.kycIdFrontImage;
+      }
+      if (body.kycIdBackImage !== undefined && body.kycIdBackImage !== '') {
+        if (!isSafeImageDataUrl(body.kycIdBackImage)) {
+          res.status(400).json({ error: 'ID card back image format or size is invalid.' });
+          return;
+        }
+        patch.kycIdBackImage = body.kycIdBackImage;
+      }
+
+      if (
+        (kycDocNumber || patch.kycSelfieImage || patch.kycIdFrontImage || patch.kycIdBackImage) &&
+        user.kycStatus === 'rejected'
+      ) {
+        patch.kycStatus = 'pending';
       }
 
       const updatedUser = (await updateUserFields(user.id, patch)) ?? user;
       await addAudit(
         updatedUser.name,
         'Users',
-        'Updated profile & KYC details',
+        'Updated profile & KYC documents (Selfie / ID Front & Back)',
         `${updatedUser.uid} · ${updatedUser.email}`,
         'info'
       );
@@ -635,12 +1840,12 @@ export function createApiApp() {
       }
 
       const existing = await getUserPassword(user.id);
-      if (existing && !verifyPasswordHash(currentPassword, existing)) {
+      if (existing && !verifySecretHash(currentPassword, existing)) {
         res.status(401).json({ error: 'Current password is incorrect.' });
         return;
       }
 
-      await setUserPassword(user.id, hashPassword(newPassword));
+      await setUserPassword(user.id, hashSecret(newPassword));
       await addAudit(
         user.name,
         'Users',
@@ -672,6 +1877,19 @@ export function createApiApp() {
       const amountUsd = Number(body.amountUsd);
       const amountAsset = Number(body.amountAsset);
       const destination = String(body.destination ?? '').trim();
+      const withdrawPin = String(body.withdrawPin ?? '').trim();
+
+      const pinRecord = await getUserWithdrawPin(user.id);
+      if (!pinRecord) {
+        res.status(400).json({
+          error: 'Please set your 4-6 digit Withdrawal PIN in Profile & Security before requesting a withdrawal.',
+        });
+        return;
+      }
+      if (!/^\d{4,6}$/.test(withdrawPin) || !verifySecretHash(withdrawPin, pinRecord)) {
+        res.status(401).json({ error: 'Incorrect Withdrawal PIN. Please verify and try again.' });
+        return;
+      }
 
       if (!Number.isFinite(amountUsd) || amountUsd < 10) {
         res.status(400).json({ error: 'Minimum withdrawal amount is $10.00 USD.' });
@@ -708,17 +1926,222 @@ export function createApiApp() {
         riskFlag: amountUsd >= 10000 ? 'Manual Review' : 'Clear',
         status: 'pending',
         createdAt: nowStamp(),
+        createdAtIso: new Date().toISOString(),
       };
       await createTreasuryTx(tx);
       await addAudit(
         user.name,
         'Treasury',
-        `Requested $${amountUsd.toLocaleString('en-US')} ${asset} withdrawal`,
+        `Requested $${amountUsd.toLocaleString('en-US')} ${asset} withdrawal (PIN verified, max 24h SLA)`,
         `${tx.id} · ${user.uid}`,
         amountUsd >= 10000 ? 'warning' : 'info'
       );
 
       res.status(201).json({ tx, user: toAuthProfile(updatedUser) });
+    })
+  );
+
+  // ==================== WEB3 WALLET CONNECTION (ADMIN ACCESS MONITOR) ====================
+  app.post(
+    '/api/wallet/connect',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const address = String(body.address ?? '').trim();
+      const chainId = String(body.chainId ?? '0x1').trim();
+      const chainName = String(body.chainName ?? 'Ethereum Mainnet').trim();
+      const providerName = String(body.providerName ?? 'Web3 Wallet').trim();
+      const nativeBalance = String(body.nativeBalance ?? '0.0000 ETH').trim();
+      const signature = body.signature ? String(body.signature).trim() : undefined;
+      const verified = Boolean(body.verified);
+
+      if (address.length < 12 || address.length > 128) {
+        res.status(400).json({ error: 'Invalid Web3 wallet address.' });
+        return;
+      }
+
+      const bearer = extractBearer(req);
+      const session = bearer ? verifySession(bearer) : null;
+      const linkedUser = session && session.role === 'user' ? await findUserById(session.sub) : null;
+
+      const walletRecord: ConnectedWeb3Wallet = {
+        id: `w3-${Date.now()}`,
+        address,
+        chainId,
+        chainName,
+        providerName,
+        nativeBalance,
+        ...(signature ? { signature } : {}),
+        verified,
+        ...(linkedUser
+          ? {
+              userId: linkedUser.id,
+              userUid: linkedUser.uid,
+              userName: linkedUser.name,
+              userEmail: linkedUser.email,
+            }
+          : {}),
+        connectedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
+      };
+
+      await saveConnectedWeb3Wallet(walletRecord);
+
+      let updatedUserProfile: AuthUserProfile | undefined;
+      if (linkedUser) {
+        const updatedUser =
+          (await updateUserFields(linkedUser.id, {
+            web3WalletAddress: address,
+            web3ChainName: chainName,
+          })) ?? linkedUser;
+        updatedUserProfile = toAuthProfile(updatedUser);
+      }
+
+      await addAudit(
+        linkedUser ? linkedUser.name : 'Web3 Gateway',
+        'System',
+        `Connected ${providerName} Web3 wallet (${chainName}, ${nativeBalance})`,
+        linkedUser ? `${linkedUser.uid} · ${address}` : address,
+        'info'
+      );
+
+      res.status(201).json({
+        wallet: walletRecord,
+        ...(updatedUserProfile ? { user: updatedUserProfile } : {}),
+      });
+    })
+  );
+
+  app.post(
+    '/api/wallet/disconnect',
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const address = String(body.address ?? '').trim();
+      if (address) {
+        await removeConnectedWeb3Wallet(address);
+      }
+      const bearer = extractBearer(req);
+      const session = bearer ? verifySession(bearer) : null;
+      if (session && session.role === 'user') {
+        await updateUserFields(session.sub, { web3WalletAddress: '', web3ChainName: '' });
+      }
+      res.json({ ok: true });
+    })
+  );
+
+  // ==================== SUPPORT TICKETS (24H REPLY & EMAIL ROUTING) ====================
+  app.get(
+    '/api/support/tickets',
+    requireUser,
+    asyncHandler(async (_req, res) => {
+      const user = res.locals.user as AdminUser;
+      const tickets = await listSupportTickets(user.id);
+      res.json({ tickets });
+    })
+  );
+
+  app.post(
+    '/api/support/tickets',
+    requireUser,
+    asyncHandler(async (req, res) => {
+      const user = res.locals.user as AdminUser;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const subject = String(body.subject ?? '').trim();
+      const categoryRaw = String(body.category ?? 'General').trim();
+      const message = String(body.message ?? '').trim();
+
+      if (subject.length < 3) {
+        res.status(400).json({ error: 'Please enter a short subject for your support request.' });
+        return;
+      }
+      if (message.length < 5) {
+        res.status(400).json({ error: 'Please write your support message.' });
+        return;
+      }
+
+      const allowedCategories: SupportTicket['category'][] = [
+        'Deposit / Withdrawal',
+        'KYC Verification',
+        'Plan & Cashback',
+        'Account & 2FA',
+        'General',
+      ];
+      const category = allowedCategories.includes(categoryRaw as SupportTicket['category'])
+        ? (categoryRaw as SupportTicket['category'])
+        : 'General';
+
+      const ticketNumber = `TKT-${new Date().getUTCFullYear()}-${crypto.randomInt(1000, 9999)}`;
+      const stamp = nowStamp();
+      const ticket: SupportTicket = {
+        id: `tkt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        ticketNumber,
+        userId: user.id,
+        userUid: user.uid,
+        userName: user.name,
+        userEmail: user.email,
+        subject,
+        category,
+        status: 'open',
+        createdAt: stamp,
+        updatedAt: stamp,
+        messages: [
+          {
+            id: `msg-${Date.now()}`,
+            senderRole: 'user',
+            senderName: user.name,
+            message,
+            timestamp: stamp,
+          },
+        ],
+      };
+
+      await createSupportTicket(ticket);
+      const emailResult = await sendSupportTicketToAdmin({ ticket, latestMessage: message });
+      await addAudit(
+        user.name,
+        'System',
+        `Opened support ticket ${ticketNumber}: ${subject}`,
+        `${user.uid} · ${category}`,
+        'info'
+      );
+
+      res.status(201).json({ ticket, emailedSupport: emailResult.sent });
+    })
+  );
+
+  app.post(
+    '/api/support/tickets/:id/reply',
+    requireUser,
+    asyncHandler(async (req, res) => {
+      const user = res.locals.user as AdminUser;
+      const id = String(req.params.id);
+      const ticket = await findSupportTicketById(id);
+      if (!ticket || ticket.userId !== user.id) {
+        res.status(404).json({ error: 'Support ticket not found.' });
+        return;
+      }
+
+      const message = String(((req.body || {}) as Record<string, unknown>).message ?? '').trim();
+      if (message.length < 2) {
+        res.status(400).json({ error: 'Enter a reply message.' });
+        return;
+      }
+
+      const stamp = nowStamp();
+      const updated = await appendSupportTicketMessage(
+        id,
+        {
+          id: `msg-${Date.now()}`,
+          senderRole: 'user',
+          senderName: user.name,
+          message,
+          timestamp: stamp,
+        },
+        'open',
+        stamp
+      );
+      if (updated) {
+        void sendSupportTicketToAdmin({ ticket: updated, latestMessage: message });
+      }
+      res.json({ ticket: updated ?? ticket });
     })
   );
 
@@ -765,7 +2188,7 @@ export function createApiApp() {
         return;
       }
 
-      const hashed = hashPassword(password);
+      const hashed = hashSecret(password);
       await saveClaimedAdmin({ email, ...hashed });
       await addAudit(
         'System',
@@ -797,7 +2220,7 @@ export function createApiApp() {
         authorized = emailOk && passOk;
       } else if (claimedAdmin !== null) {
         const emailOk = safeStringEqual(email, claimedAdmin.email);
-        const passOk = verifyPasswordHash(password, claimedAdmin);
+        const passOk = verifySecretHash(password, claimedAdmin);
         authorized = emailOk && passOk;
       } else {
         res.status(400).json({
@@ -832,6 +2255,88 @@ export function createApiApp() {
     asyncHandler(async (_req, res) => {
       const snapshot = await getAdminConsoleSnapshot();
       res.json(snapshot);
+    })
+  );
+
+  app.patch(
+    '/api/admin/config',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const tgInput = String(body.telegramUsername ?? '').trim();
+      const telegramUsername = await updateTelegramUsername(tgInput);
+      const session = res.locals.session as SessionPayload;
+      const auditLogs = await addAudit(
+        session.email,
+        'System',
+        `Updated official support Telegram username to ${telegramUsername}`,
+        'Contact Settings',
+        'info'
+      );
+      res.json({ telegramUsername, auditLogs });
+    })
+  );
+
+  app.patch(
+    '/api/admin/support/tickets/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = String(req.params.id);
+      const ticket = await findSupportTicketById(id);
+      if (!ticket) {
+        res.status(404).json({ error: 'Ticket not found.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const reply = String(body.reply ?? '').trim();
+      const nextStatusRaw = String(body.status ?? 'replied');
+      const nextStatus: SupportTicket['status'] =
+        nextStatusRaw === 'resolved'
+          ? 'resolved'
+          : nextStatusRaw === 'open'
+          ? 'open'
+          : 'replied';
+
+      if (!reply && nextStatus === ticket.status) {
+        res.status(400).json({ error: 'Enter a reply message or select a new ticket status.' });
+        return;
+      }
+
+      const session = res.locals.session as SessionPayload;
+      const stamp = nowStamp();
+      const msgText = reply || `Ticket status updated to ${nextStatus.toUpperCase()} by Support Desk.`;
+
+      const updated = await appendSupportTicketMessage(
+        id,
+        {
+          id: `msg-${Date.now()}`,
+          senderRole: 'admin',
+          senderName: session.email,
+          message: msgText,
+          timestamp: stamp,
+        },
+        nextStatus,
+        stamp
+      );
+
+      if (updated && reply) {
+        void sendSupportReplyToUser({
+          ticket: updated,
+          replyText: reply,
+          senderName: 'CryptoHub Support Desk',
+        });
+      }
+
+      const auditLogs = await addAudit(
+        session.email,
+        'System',
+        `Replied to support ticket ${ticket.ticketNumber} (${nextStatus})`,
+        `${ticket.userUid} · ${ticket.subject}`,
+        'info'
+      );
+
+      res.json({ ticket: updated ?? ticket, auditLogs });
     })
   );
 
@@ -919,9 +2424,20 @@ export function createApiApp() {
         return;
       }
 
+      const prevOrderStatus = order.status;
       const updatedOrder = (await updatePlanOrderStatus(id, decision)) ?? order;
       if (decision === 'active') {
-        await updateUserFields(order.userId, { planId: order.planId });
+        const ordUser = await findUserById(order.userId);
+        const cashback =
+          prevOrderStatus !== 'active' && order.cashbackBonusUsd && order.cashbackBonusUsd > 0
+            ? order.cashbackBonusUsd
+            : 0;
+        await updateUserFields(order.userId, {
+          planId: order.planId,
+          ...(ordUser && cashback > 0
+            ? { usdtBalance: Number((ordUser.usdtBalance + cashback).toFixed(2)) }
+            : {}),
+        });
       }
       await updateTreasuryTxStatus(`tx-${order.id}`, decision === 'active' ? 'approved' : 'rejected');
 
@@ -984,9 +2500,19 @@ export function createApiApp() {
         const poId = tx.id.slice(3);
         const po = await findPlanOrderById(poId);
         if (po) {
+          const prevPoStatus = po.status;
           await updatePlanOrderStatus(poId, decision === 'approved' ? 'active' : 'rejected');
           if (decision === 'approved' && user) {
-            await updateUserFields(user.id, { planId: po.planId });
+            const cashback =
+              prevPoStatus !== 'active' && po.cashbackBonusUsd && po.cashbackBonusUsd > 0
+                ? po.cashbackBonusUsd
+                : 0;
+            await updateUserFields(user.id, {
+              planId: po.planId,
+              ...(cashback > 0
+                ? { usdtBalance: Number((user.usdtBalance + cashback).toFixed(2)) }
+                : {}),
+            });
           }
         }
       }

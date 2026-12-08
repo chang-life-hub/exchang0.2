@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, CandlestickChart, Layers, LineChart, Wallet } from 'lucide-react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { BarChart3, CandlestickChart, Layers, LineChart, Send, Wallet, X } from 'lucide-react';
 import {
   INITIAL_ADMIN_USERS,
   INITIAL_AUDIT_LOGS,
@@ -18,6 +19,7 @@ import {
   AdminAuditLog,
   AdminUser,
   AuthUserProfile,
+  ConnectedWeb3Wallet,
   FuturesOrder,
   FuturesPosition,
   HoldingsMap,
@@ -27,6 +29,7 @@ import {
   PlanOrder,
   PlatformControls,
   StakingVault,
+  SupportTicket,
   TradeHistoryEntry,
   TreasuryTx,
 } from './types/crypto';
@@ -38,8 +41,17 @@ import { PortfolioView } from './components/PortfolioView';
 import { AdminPanel } from './components/AdminPanel';
 import { AdminLoginPage } from './components/AdminLoginPage';
 import { AuthModal } from './components/AuthModal';
+import { EmailVerificationPage } from './components/EmailVerificationPage';
 import { LegalDocKey, LegalModal } from './components/LegalModal';
+import { OfferNoticeModal } from './components/OfferNoticeModal';
 import { UserDashboard } from './components/UserDashboard';
+import {
+  auth,
+  exchangeFirebaseIdTokenForSession,
+  signOutFirebaseUser,
+  type FirebaseSessionPayload,
+} from './firebase';
+import { connectInjectedWeb3Wallet, getChainName } from './utils/web3Wallet';
 
 const BRAND_LOGO_URL = '/assets/aistudio/Metallic_C_E_Logo_with_Golden_Swoosh__1__ddbe6545.png';
 
@@ -54,14 +66,36 @@ export default function App() {
   const [selectedSymbol, setSelectedSymbol] = useState<string>('BTC');
   const [watchlist, setWatchlist] = useState<string[]>(['BTC', 'ETH', 'SOL']);
   const [activePlanId, setActivePlanId] = useState<MembershipPlan['id']>('starter');
-  const [walletConnected, setWalletConnected] = useState<boolean>(false);
+  const [connectedWallet, setConnectedWallet] = useState<ConnectedWeb3Wallet | null>(null);
   const [isDark, setIsDark] = useState<boolean>(true);
+  const [offerModalOpen, setOfferModalOpen] = useState<boolean>(true);
 
-  // User Auth & Subscription State (in-memory only, never localStorage)
+  // Manual Web3 fallback modal state (used when no browser wallet extension is injected)
+  const [manualWalletOpen, setManualWalletOpen] = useState<boolean>(false);
+  const [manualWalletAddr, setManualWalletAddr] = useState<string>('');
+  const [manualWalletChain, setManualWalletChain] = useState<string>('0x1');
+  const [manualWalletProvider, setManualWalletProvider] = useState<string>('MetaMask / Mobile Wallet');
+  const [manualWalletBusy, setManualWalletBusy] = useState<boolean>(false);
+  const [manualWalletError, setManualWalletError] = useState<string | null>(null);
+
+  // Public contact channels
+  const [telegramUsername, setTelegramUsername] = useState<string>('@cryptohub_support');
+  const [supportEmail, setSupportEmail] = useState<string>('support@cryptohub.exchange');
+
+  // User Auth & Firebase Verification State
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const p = new URLSearchParams(window.location.search);
+    return p.get('email');
+  });
+  const [pendingVerificationToken, setPendingVerificationToken] = useState<string | null>(null);
+  const [authPrefillEmail, setAuthPrefillEmail] = useState<string | undefined>(undefined);
   const [userToken, setUserToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
   const [userOrders, setUserOrders] = useState<PlanOrder[]>([]);
   const [userTransactions, setUserTransactions] = useState<TreasuryTx[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [justRegistered, setJustRegistered] = useState<boolean>(false);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | 'account'>('signup');
@@ -76,6 +110,8 @@ export default function App() {
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>(INITIAL_ADMIN_USERS);
   const [planOrders, setPlanOrders] = useState<PlanOrder[]>(INITIAL_PLAN_ORDERS);
   const [treasuryTxs, setTreasuryTxs] = useState<TreasuryTx[]>(INITIAL_TREASURY_TXS);
+  const [web3Wallets, setWeb3Wallets] = useState<ConnectedWeb3Wallet[]>([]);
+  const [adminSupportTickets, setAdminSupportTickets] = useState<SupportTicket[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>(INITIAL_AUDIT_LOGS);
   const [platformControls, setPlatformControls] = useState<PlatformControls>({
     spotMatching: true,
@@ -189,6 +225,58 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const applyVerifiedFirebaseSession = useCallback(
+    (session: FirebaseSessionPayload, redirectToDashboard = true) => {
+      setUserToken(session.token);
+      setCurrentUser(session.user);
+      setUserOrders(session.orders);
+      setUserTransactions(session.transactions);
+      setSupportTickets(session.supportTickets);
+      setActivePlanId(session.user.planId);
+      setPendingVerificationEmail(null);
+      setPendingVerificationToken(null);
+      setJustRegistered(false);
+      if (redirectToDashboard) {
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({}, '', '/dashboard');
+        }
+        setPathname('/dashboard');
+        setActiveTab('dashboard');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    []
+  );
+
+  // Sync Firebase Auth state & block unverified users from protected sessions
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUser(fbUser);
+      if (!fbUser) {
+        return;
+      }
+      if (!fbUser.emailVerified) {
+        setUserToken(null);
+        setCurrentUser(null);
+        setPendingVerificationEmail((prev) => fbUser.email || prev);
+        return;
+      }
+      // If user is already Firebase-verified and doesn't have an active API session yet, hydrate it cleanly
+      if (!userToken) {
+        void exchangeFirebaseIdTokenForSession(fbUser)
+          .then((session) => {
+            const onVerifyPage =
+              typeof window !== 'undefined' &&
+              (window.location.pathname === '/verify-email' ||
+                new URLSearchParams(window.location.search).has('oobCode'));
+            applyVerifiedFirebaseSession(session, onVerifyPage);
+          })
+          .catch(() => {});
+      }
+    });
+    return () => unsub();
+  }, [applyVerifiedFirebaseSession, userToken]);
+
   // Sync HTML class with dark mode toggle
   useEffect(() => {
     const root = document.documentElement;
@@ -199,7 +287,7 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Hydrate public plans, vaults, and circuit-breaker state from server
+  // Hydrate public plans, vaults, Telegram & support config from server
   const syncPublicConfig = useCallback(async () => {
     try {
       const res = await fetch('/api/public/config');
@@ -208,10 +296,14 @@ export default function App() {
         plans?: MembershipPlan[];
         vaults?: StakingVault[];
         platformControls?: PlatformControls;
+        telegramUsername?: string;
+        supportEmail?: string;
       };
       if (data.plans) setPlans(data.plans);
       if (data.vaults) setVaults(data.vaults);
       if (data.platformControls) setPlatformControls(data.platformControls);
+      if (data.telegramUsername) setTelegramUsername(data.telegramUsername);
+      if (data.supportEmail) setSupportEmail(data.supportEmail);
     } catch {
       // Fall back gracefully to initial config
     }
@@ -242,6 +334,9 @@ export default function App() {
         users?: AdminUser[];
         planOrders?: PlanOrder[];
         treasuryTxs?: TreasuryTx[];
+        web3Wallets?: ConnectedWeb3Wallet[];
+        supportTickets?: SupportTicket[];
+        telegramUsername?: string;
         auditLogs?: AdminAuditLog[];
         plans?: MembershipPlan[];
         vaults?: StakingVault[];
@@ -251,6 +346,9 @@ export default function App() {
       if (data.users) setAdminUsers(data.users);
       if (data.planOrders) setPlanOrders(data.planOrders);
       if (data.treasuryTxs) setTreasuryTxs(data.treasuryTxs);
+      if (data.web3Wallets) setWeb3Wallets(data.web3Wallets);
+      if (data.supportTickets) setAdminSupportTickets(data.supportTickets);
+      if (data.telegramUsername) setTelegramUsername(data.telegramUsername);
       if (data.auditLogs) setAuditLogs(data.auditLogs);
       if (data.plans) setPlans(data.plans);
       if (data.vaults) setVaults(data.vaults);
@@ -266,33 +364,19 @@ export default function App() {
     }
   }, [pathname, adminToken, fetchAdminState]);
 
-  // Live CoinGecko spot hydration on mount + subtle realistic market ticks
+  // Authentic live CoinMarketCap spot rates on mount + clean 30s refresh
   useEffect(() => {
     let active = true;
-    fetchLiveSpotMarkets(INITIAL_ASSETS).then((hydrated) => {
-      if (active && hydrated) {
-        setAssets(hydrated);
-      }
-    });
+    const loadMarkets = () => {
+      void fetchLiveSpotMarkets(INITIAL_ASSETS).then((res) => {
+        if (active && res && res.assets.length > 0) {
+          setAssets(res.assets);
+        }
+      });
+    };
+    loadMarkets();
 
-    const interval = setInterval(() => {
-      setAssets((prev) =>
-        prev.map((asset, idx) => {
-          const drift =
-            (Math.sin(Date.now() / 3200 + idx * 1.7) + (Math.random() - 0.5)) * 0.0009;
-          const nextPrice = Math.max(0.0001, asset.price * (1 + drift));
-          const nextSpark = [...asset.sparkline.slice(1), nextPrice];
-          return {
-            ...asset,
-            price: nextPrice,
-            high24h: Math.max(asset.high24h, nextPrice),
-            low24h: Math.min(asset.low24h, nextPrice),
-            sparkline: nextSpark,
-          };
-        })
-      );
-    }, 2800);
-
+    const interval = setInterval(loadMarkets, 30_000);
     return () => {
       active = false;
       clearInterval(interval);
@@ -600,12 +684,97 @@ export default function App() {
     ]);
   };
 
-  const handleDepositPaperUsdt = (amount: number) => {
-    setHoldings((prev) => ({
-      ...prev,
-      USDT: (prev['USDT'] ?? 0) + amount,
-    }));
+  const persistConnectedWalletToServer = useCallback(
+    async (payload: {
+      address: string;
+      chainId: string;
+      chainName: string;
+      providerName: string;
+      nativeBalance: string;
+      signature?: string;
+      verified: boolean;
+    }) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (userToken) headers.Authorization = `Bearer ${userToken}`;
+      const res = await fetch('/api/wallet/connect', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const raw = await res.text();
+      const data = raw
+        ? (JSON.parse(raw) as {
+            wallet?: ConnectedWeb3Wallet;
+            user?: AuthUserProfile;
+            error?: string;
+          })
+        : {};
+      if (!res.ok || !data.wallet) {
+        throw new Error(data.error || 'Failed to register Web3 wallet connection.');
+      }
+      setConnectedWallet(data.wallet);
+      if (data.user) {
+        setCurrentUser(data.user);
+      }
+    },
+    [userToken]
+  );
+
+  const handleConnectWeb3 = useCallback(async () => {
+    try {
+      const res = await connectInjectedWeb3Wallet();
+      await persistConnectedWalletToServer(res);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'NO_INJECTED_WALLET') {
+        setManualWalletError(null);
+        setManualWalletOpen(true);
+        return;
+      }
+      throw err;
+    }
+  }, [persistConnectedWalletToServer]);
+
+  const handleManualWalletSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setManualWalletError(null);
+    const trimmed = manualWalletAddr.trim();
+    if (trimmed.length < 16) {
+      setManualWalletError('Enter a valid Web3 wallet address (0x... or T...).');
+      return;
+    }
+    setManualWalletBusy(true);
+    try {
+      await persistConnectedWalletToServer({
+        address: trimmed,
+        chainId: manualWalletChain,
+        chainName: getChainName(manualWalletChain),
+        providerName: manualWalletProvider.trim() || 'External Web3 Wallet',
+        nativeBalance: 'Linked',
+        verified: false,
+      });
+      setManualWalletOpen(false);
+      setManualWalletAddr('');
+    } catch (err) {
+      setManualWalletError(err instanceof Error ? err.message : 'Unable to link wallet.');
+    } finally {
+      setManualWalletBusy(false);
+    }
   };
+
+  const handleDisconnectWeb3 = useCallback(async () => {
+    const addr = connectedWallet?.address || currentUser?.web3WalletAddress || '';
+    setConnectedWallet(null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (userToken) headers.Authorization = `Bearer ${userToken}`;
+    await fetch('/api/wallet/disconnect', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ address: addr }),
+    }).catch(() => {});
+    if (currentUser) {
+      setCurrentUser({ ...currentUser, web3WalletAddress: '', web3ChainName: '' });
+    }
+  }, [connectedWallet, currentUser, userToken]);
 
   const refreshUserAccount = useCallback(async (tokenOverride?: string) => {
     const token = tokenOverride ?? userToken;
@@ -619,6 +788,7 @@ export default function App() {
         user?: AuthUserProfile;
         orders?: PlanOrder[];
         transactions?: TreasuryTx[];
+        supportTickets?: SupportTicket[];
       };
       if (data.user) {
         setCurrentUser(data.user);
@@ -626,6 +796,7 @@ export default function App() {
       }
       if (data.orders) setUserOrders(data.orders);
       if (data.transactions) setUserTransactions(data.transactions);
+      if (data.supportTickets) setSupportTickets(data.supportTickets);
     } catch {
       // Ignore network errors on background sync
     }
@@ -810,6 +981,17 @@ export default function App() {
             country: data.user.country,
             planId: data.user.planId,
             kycStatus: data.user.kycStatus,
+            profileAvatar: data.user.profileAvatar,
+            kycDocType: data.user.kycDocType,
+            kycDocNumber: data.user.kycDocNumber,
+            kycSelfieImage: data.user.kycSelfieImage,
+            kycIdFrontImage: data.user.kycIdFrontImage,
+            kycIdBackImage: data.user.kycIdBackImage,
+            savedWallets: data.user.savedWallets,
+            hasWithdrawPin: data.user.hasWithdrawPin,
+            twoFactorEnabled: data.user.twoFactorEnabled,
+            web3WalletAddress: data.user.web3WalletAddress,
+            web3ChainName: data.user.web3ChainName,
             accountStatus: data.user.accountStatus,
             usdtBalance: data.user.usdtBalance,
             joinedAt: data.user.joinedAt,
@@ -953,6 +1135,71 @@ export default function App() {
     }
   };
 
+  const handleReplySupportTicket = async (
+    ticketId: string,
+    reply: string,
+    status: SupportTicket['status']
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/support/tickets/${ticketId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ reply, status }),
+      });
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to reply to support ticket');
+        return;
+      }
+      const data = (await res.json()) as {
+        ticket?: SupportTicket;
+        auditLogs?: AdminAuditLog[];
+      };
+      setAdminActionError(null);
+      if (data.ticket) {
+        setAdminSupportTickets((prev) =>
+          prev.map((t) => (t.id === ticketId ? data.ticket! : t))
+        );
+        setSupportTickets((prev) =>
+          prev.map((t) => (t.id === ticketId ? data.ticket! : t))
+        );
+      }
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      setAdminActionError('Network error while replying to support ticket.');
+    }
+  };
+
+  const handleUpdateTelegramUsername = async (username: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch('/api/admin/config', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ telegramUsername: username }),
+      });
+      if (!res.ok) {
+        await readAdminError(res, 'Failed to update Telegram support handle');
+        return;
+      }
+      const data = (await res.json()) as {
+        telegramUsername?: string;
+        auditLogs?: AdminAuditLog[];
+      };
+      setAdminActionError(null);
+      if (data.telegramUsername) setTelegramUsername(data.telegramUsername);
+      if (data.auditLogs) setAuditLogs(data.auditLogs);
+    } catch {
+      setAdminActionError('Network error while updating Telegram handle.');
+    }
+  };
+
   // ==================== /admin ROUTE ====================
   if (pathname.startsWith('/admin')) {
     if (!adminToken) {
@@ -987,6 +1234,11 @@ export default function App() {
             onProcessPlanOrder={handleProcessPlanOrder}
             treasuryTxs={treasuryTxs}
             onProcessTreasuryTx={handleProcessTreasuryTx}
+            web3Wallets={web3Wallets}
+            supportTickets={adminSupportTickets}
+            telegramUsername={telegramUsername}
+            onReplySupportTicket={handleReplySupportTicket}
+            onUpdateTelegramUsername={handleUpdateTelegramUsername}
             auditLogs={auditLogs}
             platformControls={platformControls}
             onTogglePlatformControl={handleTogglePlatformControl}
@@ -1023,15 +1275,39 @@ export default function App() {
     { id: 'portfolio', label: 'Portfolio', icon: Wallet },
   ];
 
+  const urlSearchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const vtoken = urlSearchParams?.get('vtoken');
+  const oobCode = urlSearchParams?.get('oobCode');
+  const actionMode = urlSearchParams?.get('mode');
+  const isVerifyEmailRoute =
+    pathname === '/verify-email' ||
+    Boolean(vtoken) ||
+    (Boolean(oobCode) && actionMode === 'verifyEmail');
+  const isUnverifiedFirebaseUser = Boolean(
+    (firebaseUser && !firebaseUser.emailVerified) ||
+      ((pendingVerificationEmail || pendingVerificationToken) && !currentUser)
+  );
+  const isDashboardActive =
+    (activeTab === 'dashboard' || pathname === '/dashboard') &&
+    Boolean(currentUser && userToken && currentUser.emailVerified !== false) &&
+    !isVerifyEmailRoute;
+
   const handleSelectPublicTab = (tab: Exclude<NavTab, 'admin'>) => {
+    if (pathname === '/verify-email' || pathname === '/dashboard') {
+      navigateTo('/', tab);
+      return;
+    }
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const zone3Label = currentUser
+  const zone3Label = currentUser && currentUser.emailVerified !== false
     ? `${currentUser.name.split(' ')[0]} · Dashboard`
-    : walletConnected
-    ? '0x71C9...89A4'
+    : isUnverifiedFirebaseUser
+    ? 'Verify Email · Pending'
+    : connectedWallet
+    ? `${connectedWallet.address.slice(0, 6)}...${connectedWallet.address.slice(-4)}`
     : 'Sign Up / Account';
 
   return (
@@ -1059,7 +1335,7 @@ export default function App() {
           {/* Zone 2: Concise single-line text nav links (5 links) */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {navItems.map((item) => {
-              const active = activeTab === item.id;
+              const active = !isVerifyEmailRoute && !isDashboardActive && activeTab === item.id;
               return (
                 <button
                   key={item.id}
@@ -1082,23 +1358,34 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (currentUser && userToken) {
-                  setActiveTab('dashboard');
+                if (currentUser && userToken && currentUser.emailVerified !== false) {
+                  navigateTo('/dashboard', 'dashboard');
                   void refreshUserAccount(userToken);
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                  return;
+                }
+                if (isUnverifiedFirebaseUser) {
+                  navigateTo('/verify-email');
                   return;
                 }
                 setAuthContextMsg(null);
+                setAuthPrefillEmail(undefined);
                 setAuthModalMode('signup');
                 setAuthModalOpen(true);
               }}
-              className={`px-3.5 sm:px-4 min-h-[40px] rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer max-w-[180px] truncate ${
-                activeTab === 'dashboard' && currentUser
+              className={`px-3.5 sm:px-4 min-h-[40px] rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer max-w-[190px] inline-flex items-center gap-2 ${
+                isDashboardActive
                   ? 'bg-[#0ECB81] text-[#0B0E11]'
                   : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11]'
               }`}
             >
-              {zone3Label}
+              {currentUser?.profileAvatar && (
+                <img
+                  src={currentUser.profileAvatar}
+                  alt={currentUser.name}
+                  className="w-5 h-5 rounded-full object-cover border border-[#0B0E11]/30 shrink-0"
+                />
+              )}
+              <span className="truncate">{zone3Label}</span>
             </button>
           </div>
         </div>
@@ -1112,110 +1399,199 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-3 sm:pt-4">
-        {activeTab === 'markets' && (
-          <MarketsOverview
-            assets={assets}
-            watchlist={watchlist}
-            onToggleWatchlist={handleToggleWatchlist}
-            onTradeAsset={handleTradeAsset}
-            onGoToPlans={() => setActiveTab('plans')}
-            onGoToCharts={() => setActiveTab('charts')}
-          />
-        )}
-
-        {activeTab === 'futures' && (
-          <FuturesTerminal
-            assets={assets}
-            selectedSymbol={selectedSymbol}
-            onSelectSymbol={setSelectedSymbol}
-            availableUsdt={holdings['USDT'] ?? 0}
-            activePlan={activePlan}
-            positions={positions}
-            openOrders={openOrders}
-            history={history}
-            onPlaceOrder={handlePlaceOrder}
-            onClosePosition={(id) => handleClosePosition(id, false)}
-            onCancelOrder={handleCancelOrder}
-            onFillOrderNow={handleFillOrderNow}
-            futuresMatchingEnabled={platformControls.futuresMatching}
-          />
-        )}
-
-        {activeTab === 'charts' && (
-          <AnalyticsCharts assets={assets} onTradeAsset={handleTradeAsset} />
-        )}
-
-        {activeTab === 'plans' && (
-          <PlansAndYield
-            activePlanId={activePlanId}
-            onSelectPlan={setActivePlanId}
-            assets={assets}
-            holdings={holdings}
-            plans={plans}
-            vaults={vaults}
-            currentUser={currentUser}
-            userOrders={userOrders}
-            onRequireSignupForPlan={(msg) => {
-              setAuthContextMsg(msg);
-              setAuthModalMode('signup');
+        {(activeTab === 'dashboard' || pathname === '/dashboard') &&
+        !isDashboardActive &&
+        !isVerifyEmailRoute &&
+        !isUnverifiedFirebaseUser ? (
+          <section className="max-w-lg mx-auto py-12 px-2">
+            <div className="bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl p-6 sm:p-8 text-center space-y-4 shadow-xl">
+              <h1 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                Verified Account Required
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-[#848E9C] leading-relaxed">
+                Sign in with an email-verified CryptoHub account or register a new account to access your dashboard, treasury ledger, and custody controls.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthPrefillEmail(undefined);
+                    setAuthContextMsg('Sign in with your verified email to open your dashboard.');
+                    setAuthModalMode('login');
+                    setAuthModalOpen(true);
+                  }}
+                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold cursor-pointer"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthPrefillEmail(undefined);
+                    setAuthContextMsg(null);
+                    setAuthModalMode('signup');
+                    setAuthModalOpen(true);
+                  }}
+                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-[#2B3139] hover:border-[#F0B90B] text-slate-800 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  Create Account
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : isVerifyEmailRoute ||
+          ((activeTab === 'dashboard' || pathname === '/dashboard') && !isDashboardActive) ? (
+          <EmailVerificationPage
+            pendingEmail={firebaseUser?.email || pendingVerificationEmail || ''}
+            pendingToken={pendingVerificationToken}
+            vtoken={vtoken}
+            oobCode={oobCode}
+            actionMode={actionMode}
+            onVerifiedSuccess={(session) => applyVerifiedFirebaseSession(session, true)}
+            onOpenSignIn={(emailForLogin) => {
+              setAuthPrefillEmail(emailForLogin);
+              setAuthContextMsg(
+                emailForLogin
+                  ? 'Sign in with your verified email and password to access your dashboard.'
+                  : 'Sign in with your email and password.'
+              );
+              setAuthModalMode('login');
               setAuthModalOpen(true);
             }}
-            onPurchasePlan={handlePurchasePlan}
-            onStakeVault={handleStakeVault}
-          />
-        )}
-
-        {activeTab === 'portfolio' && (
-          <PortfolioView
-            assets={assets}
-            holdings={holdings}
-            positions={positions}
-            activeStakes={activeStakes}
-            history={history}
-            onExecuteSwap={handleExecuteSwap}
-            onUnstake={handleUnstake}
-            onTradeAsset={handleTradeAsset}
-          />
-        )}
-
-        {activeTab === 'dashboard' && currentUser && userToken && (
-          <UserDashboard
-            user={currentUser}
-            userToken={userToken}
-            activePlan={activePlan}
-            userOrders={userOrders}
-            userTransactions={userTransactions}
-            btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
-            isDark={isDark}
-            walletConnected={walletConnected}
-            justRegistered={justRegistered}
-            onDismissWelcome={() => setJustRegistered(false)}
-            onToggleTheme={() => setIsDark((d) => !d)}
-            onToggleWallet={() => setWalletConnected((v) => !v)}
-            onUserUpdated={(updated) => {
-              setCurrentUser(updated);
-              setActivePlanId(updated.planId);
-            }}
-            onRefreshAccount={() => refreshUserAccount(userToken)}
-            onTransactionCreated={(tx, updatedUser) => {
-              setUserTransactions((prev) => [tx, ...prev]);
-              if (updatedUser) {
-                setCurrentUser(updatedUser);
-                setActivePlanId(updatedUser.planId);
-              }
-            }}
-            onNavigateToPlans={() => handleSelectPublicTab('plans')}
-            onNavigateToMarkets={() => handleSelectPublicTab('markets')}
-            onNavigateToFutures={() => handleSelectPublicTab('futures')}
-            onLogout={() => {
+            onBackToMarkets={() => navigateTo('/', 'markets')}
+            onSignedOut={() => {
               setUserToken(null);
               setCurrentUser(null);
-              setUserOrders([]);
-              setUserTransactions([]);
-              setJustRegistered(false);
-              setActiveTab('markets');
+              setPendingVerificationEmail(null);
+              setPendingVerificationToken(null);
+              setAuthPrefillEmail(undefined);
+              setAuthModalMode('signup');
+              setAuthModalOpen(true);
+              navigateTo('/', 'markets');
             }}
           />
+        ) : (
+          <>
+            {!isDashboardActive && activeTab === 'markets' && (
+              <MarketsOverview
+                assets={assets}
+                watchlist={watchlist}
+                onToggleWatchlist={handleToggleWatchlist}
+                onTradeAsset={handleTradeAsset}
+                onGoToPlans={() => handleSelectPublicTab('plans')}
+                onGoToCharts={() => handleSelectPublicTab('charts')}
+              />
+            )}
+
+            {!isDashboardActive && activeTab === 'futures' && (
+              <FuturesTerminal
+                assets={assets}
+                selectedSymbol={selectedSymbol}
+                onSelectSymbol={setSelectedSymbol}
+                availableUsdt={holdings['USDT'] ?? 0}
+                activePlan={activePlan}
+                positions={positions}
+                openOrders={openOrders}
+                history={history}
+                onPlaceOrder={handlePlaceOrder}
+                onClosePosition={(id) => handleClosePosition(id, false)}
+                onCancelOrder={handleCancelOrder}
+                onFillOrderNow={handleFillOrderNow}
+                futuresMatchingEnabled={platformControls.futuresMatching}
+              />
+            )}
+
+            {!isDashboardActive && activeTab === 'charts' && (
+              <AnalyticsCharts assets={assets} onTradeAsset={handleTradeAsset} />
+            )}
+
+            {!isDashboardActive && activeTab === 'plans' && (
+              <PlansAndYield
+                activePlanId={activePlanId}
+                onSelectPlan={setActivePlanId}
+                assets={assets}
+                holdings={holdings}
+                plans={plans}
+                vaults={vaults}
+                currentUser={currentUser}
+                userOrders={userOrders}
+                onRequireSignupForPlan={(msg) => {
+                  setAuthContextMsg(msg);
+                  setAuthModalMode('signup');
+                  setAuthModalOpen(true);
+                }}
+                onPurchasePlan={handlePurchasePlan}
+                onStakeVault={handleStakeVault}
+              />
+            )}
+
+            {!isDashboardActive && activeTab === 'portfolio' && (
+              <PortfolioView
+                assets={assets}
+                holdings={holdings}
+                positions={positions}
+                activeStakes={activeStakes}
+                history={history}
+                onExecuteSwap={handleExecuteSwap}
+                onUnstake={handleUnstake}
+                onTradeAsset={handleTradeAsset}
+              />
+            )}
+
+            {isDashboardActive && currentUser && userToken && (
+              <UserDashboard
+                user={currentUser}
+                userToken={userToken}
+                activePlan={activePlan}
+                userOrders={userOrders}
+                userTransactions={userTransactions}
+                supportTickets={supportTickets}
+                btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
+                isDark={isDark}
+                connectedWallet={connectedWallet}
+                telegramUsername={telegramUsername}
+                supportEmail={supportEmail}
+                justRegistered={justRegistered}
+                onDismissWelcome={() => setJustRegistered(false)}
+                onToggleTheme={() => setIsDark((d) => !d)}
+                onConnectWeb3={handleConnectWeb3}
+                onDisconnectWeb3={handleDisconnectWeb3}
+                onUserUpdated={(updated) => {
+                  setCurrentUser(updated);
+                  setActivePlanId(updated.planId);
+                }}
+                onRefreshAccount={() => refreshUserAccount(userToken)}
+                onTransactionCreated={(tx, updatedUser) => {
+                  setUserTransactions((prev) => [tx, ...prev]);
+                  if (updatedUser) {
+                    setCurrentUser(updatedUser);
+                    setActivePlanId(updatedUser.planId);
+                  }
+                }}
+                onTicketCreated={(ticket) => {
+                  setSupportTickets((prev) => [ticket, ...prev]);
+                }}
+                onTicketUpdated={(ticket) => {
+                  setSupportTickets((prev) => prev.map((t) => (t.id === ticket.id ? ticket : t)));
+                }}
+                onNavigateToPlans={() => handleSelectPublicTab('plans')}
+                onNavigateToMarkets={() => handleSelectPublicTab('markets')}
+                onNavigateToFutures={() => handleSelectPublicTab('futures')}
+                onLogout={() => {
+                  void signOutFirebaseUser();
+                  setUserToken(null);
+                  setCurrentUser(null);
+                  setPendingVerificationEmail(null);
+                  setPendingVerificationToken(null);
+                  setUserOrders([]);
+                  setUserTransactions([]);
+                  setSupportTickets([]);
+                  setJustRegistered(false);
+                  navigateTo('/', 'markets');
+                }}
+              />
+            )}
+          </>
         )}
       </main>
 
@@ -1243,12 +1619,20 @@ export default function App() {
               <p className="text-xs sm:text-[13px] text-slate-600 dark:text-[#848E9C] leading-relaxed max-w-sm">
                 Global multi-asset cryptocurrency exchange, perpetual futures execution terminal, and structured daily allocation plans built for active and institutional portfolios.
               </p>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-[#848E9C]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-500 dark:text-[#848E9C]">
                 <span className="font-mono text-slate-800 dark:text-slate-200">
-                  support@cryptohub.exchange
+                  {supportEmail}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>24/7 Institutional Desk</span>
+                <a
+                  href={`https://t.me/${telegramUsername.replace(/^@/, '') || 'cryptohub_support'}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-semibold text-[#229ED9] hover:underline"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Telegram ({telegramUsername})
+                </a>
               </div>
             </div>
 
@@ -1334,6 +1718,17 @@ export default function App() {
                   >
                     Margin & PnL Calculator
                   </button>
+                </li>
+                <li>
+                  <a
+                    href={`https://t.me/${telegramUsername.replace(/^@/, '') || 'cryptohub_support'}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-[#229ED9] hover:underline font-semibold transition-colors py-0.5"
+                  >
+                    <Send className="w-3 h-3" />
+                    Contact Us on Telegram ({telegramUsername})
+                  </a>
                 </li>
                 <li>
                   <button
@@ -1515,46 +1910,150 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         initialMode={authModalMode}
+        prefillEmail={authPrefillEmail}
         onClose={() => setAuthModalOpen(false)}
         user={currentUser}
         userToken={userToken}
         userOrders={userOrders}
-        onAuthSuccess={(token, user, orders, transactions, authMode) => {
+        onAuthSuccess={(token, user, orders, transactions, authMode, tickets) => {
           const cameFromPlan = Boolean(authContextMsg);
           setUserToken(token);
           setCurrentUser(user);
           setUserOrders(orders);
           setUserTransactions(transactions ?? []);
+          setSupportTickets(tickets ?? []);
           setActivePlanId(user.planId);
+          setPendingVerificationEmail(null);
+          setPendingVerificationToken(null);
           setJustRegistered(authMode === 'signup');
           setAuthContextMsg(null);
           if (!cameFromPlan) {
-            setActiveTab('dashboard');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            navigateTo('/dashboard', 'dashboard');
           }
+        }}
+        onVerificationPending={(pendingEmail, pendingToken) => {
+          setUserToken(null);
+          setCurrentUser(null);
+          setPendingVerificationEmail(pendingEmail);
+          setPendingVerificationToken(pendingToken || null);
+          setAuthContextMsg(null);
+          navigateTo('/verify-email');
         }}
         onUserUpdated={(user) => {
           setCurrentUser(user);
           setActivePlanId(user.planId);
         }}
         onLogout={() => {
+          void signOutFirebaseUser();
           setUserToken(null);
           setCurrentUser(null);
+          setPendingVerificationEmail(null);
+          setPendingVerificationToken(null);
           setUserOrders([]);
           setUserTransactions([]);
+          setSupportTickets([]);
           setJustRegistered(false);
-          setActiveTab('markets');
+          navigateTo('/', 'markets');
         }}
-        walletConnected={walletConnected}
-        onToggleWallet={() => setWalletConnected((v) => !v)}
-        usdtBalance={holdings['USDT'] ?? 0}
+        connectedWallet={connectedWallet}
+        onConnectWeb3={handleConnectWeb3}
+        onDisconnectWeb3={handleDisconnectWeb3}
         btcPrice={assets.find((a) => a.symbol === 'BTC')?.price ?? 96000}
-        onDepositPaperUsdt={handleDepositPaperUsdt}
         activePlan={activePlan}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
         pendingContextMessage={authContextMsg}
       />
+
+      <OfferNoticeModal
+        open={offerModalOpen && !pathname.startsWith('/admin') && !isVerifyEmailRoute}
+        onClose={() => setOfferModalOpen(false)}
+        onClaimOffer={() => {
+          setOfferModalOpen(false);
+          handleSelectPublicTab('plans');
+        }}
+      />
+
+      {manualWalletOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-[#F0B90B]" />
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Connect Web3 Wallet
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualWalletOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-[#848E9C]">
+              No browser wallet extension (MetaMask/Trust) was detected in this browser. Link your Web3 address directly to sync custody visibility with Operations.
+            </p>
+            <form onSubmit={handleManualWalletSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-[#848E9C] mb-1">
+                  Wallet Provider / App
+                </label>
+                <input
+                  type="text"
+                  value={manualWalletProvider}
+                  onChange={(e) => setManualWalletProvider(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-[#848E9C] mb-1">
+                  Network / Chain
+                </label>
+                <select
+                  value={manualWalletChain}
+                  onChange={(e) => setManualWalletChain(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="0x1">Ethereum Mainnet (ERC-20)</option>
+                  <option value="0x38">BNB Smart Chain (BEP-20)</option>
+                  <option value="0x89">Polygon Mainnet</option>
+                  <option value="0xa4b1">Arbitrum One</option>
+                  <option value="0xtron">TRON Network (TRC-20)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-[#848E9C] mb-1">
+                  Public Wallet Address
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={manualWalletAddr}
+                  onChange={(e) => setManualWalletAddr(e.target.value)}
+                  placeholder="0x... or T..."
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] font-mono text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+              {manualWalletError && (
+                <div className="text-xs text-rose-500">{manualWalletError}</div>
+              )}
+              <button
+                type="submit"
+                disabled={manualWalletBusy}
+                className="w-full min-h-[42px] py-2 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold cursor-pointer"
+              >
+                {manualWalletBusy ? 'Linking Wallet...' : 'Link Web3 Wallet'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
 
       <LegalModal
         open={legalModalOpen}

@@ -1,12 +1,34 @@
 import { useEffect, useState } from 'react';
-import { Check, CheckCircle2, Copy, Eye, EyeOff, LogOut, Moon, Sun, UserPlus, Wallet, X } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  LogOut,
+  MailCheck,
+  Moon,
+  Sun,
+  UserPlus,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { COUNTRIES } from '../data/countries';
 import { OFFICIAL_PAYMENT_WALLETS } from '../data/paymentWallets';
-import { AuthUserProfile, MembershipPlan, PlanOrder, TreasuryTx } from '../types/crypto';
+import { recordResendAttempt } from '../firebase';
+import {
+  AuthUserProfile,
+  ConnectedWeb3Wallet,
+  MembershipPlan,
+  PlanOrder,
+  SupportTicket,
+  TreasuryTx,
+} from '../types/crypto';
 import { CoinIcon } from './CoinIcon';
 
 interface AuthModalProps {
   open: boolean;
   initialMode?: 'signup' | 'login' | 'account';
+  prefillEmail?: string;
   onClose: () => void;
   user: AuthUserProfile | null;
   userToken: string | null;
@@ -16,49 +38,38 @@ interface AuthModalProps {
     user: AuthUserProfile,
     orders: PlanOrder[],
     transactions?: TreasuryTx[],
-    authMode?: 'signup' | 'login'
+    authMode?: 'signup' | 'login',
+    supportTickets?: SupportTicket[]
   ) => void;
+  onVerificationPending: (email: string, pendingToken?: string | null) => void;
   onUserUpdated: (user: AuthUserProfile) => void;
   onLogout: () => void;
-  walletConnected: boolean;
-  onToggleWallet: () => void;
-  usdtBalance: number;
+  connectedWallet: ConnectedWeb3Wallet | null;
+  onConnectWeb3: () => Promise<void>;
+  onDisconnectWeb3: () => Promise<void>;
   btcPrice?: number;
-  onDepositPaperUsdt: (amount: number) => void;
   activePlan: MembershipPlan;
   isDark: boolean;
   onToggleTheme: () => void;
   pendingContextMessage?: string | null;
 }
 
-const COUNTRIES = [
-  'United Arab Emirates',
-  'Pakistan',
-  'United Kingdom',
-  'United States',
-  'Singapore',
-  'Switzerland',
-  'Saudi Arabia',
-  'Germany',
-  'Canada',
-  'Other',
-];
-
 export function AuthModal({
   open,
   initialMode = 'signup',
+  prefillEmail,
   onClose,
   user,
   userToken,
   userOrders,
   onAuthSuccess,
+  onVerificationPending,
   onUserUpdated,
   onLogout,
-  walletConnected,
-  onToggleWallet,
-  usdtBalance,
+  connectedWallet,
+  onConnectWeb3,
+  onDisconnectWeb3,
   btcPrice = 96000,
-  onDepositPaperUsdt,
   activePlan,
   isDark,
   onToggleTheme,
@@ -73,15 +84,10 @@ export function AuthModal({
   const [country, setCountry] = useState('United Arab Emirates');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (open) {
-      setMode(initialMode === 'login' ? 'login' : 'signup');
-      setError(null);
-    }
-  }, [open, initialMode]);
+  const [submitting, setSubmitting] = useState(false);
+  const [walletBusy, setWalletBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Real deposit request state (for signed-in users)
   const [depositAsset, setDepositAsset] = useState<'USDT' | 'BTC'>('USDT');
@@ -90,45 +96,126 @@ export function AuthModal({
   const [depositNotice, setDepositNotice] = useState<string | null>(null);
   const [copiedWallet, setCopiedWallet] = useState(false);
 
+  useEffect(() => {
+    if (open) {
+      setMode(initialMode === 'login' ? 'login' : 'signup');
+      if (prefillEmail) setEmail(prefillEmail);
+      setError(null);
+    }
+  }, [open, initialMode, prefillEmail]);
+
   if (!open) return null;
+
+  const parseJsonSafe = async <T,>(res: Response): Promise<T> => {
+    const raw = await res.text();
+    try {
+      return (raw ? JSON.parse(raw) : {}) as T;
+    } catch {
+      return {} as T;
+    }
+  };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (mode === 'signup') {
+      if (name.trim().length < 2) {
+        setError('Please enter your full legal name.');
+        return;
+      }
+      if (phone.trim().length < 7) {
+        setError('Please enter a valid phone number with country code.');
+        return;
+      }
+      if (!country || country.toLowerCase() === 'other') {
+        setError('Please select your country from the list.');
+        return;
+      }
+    }
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const endpoint = mode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
-      const payload =
-        mode === 'signup'
-          ? { name, email, phone, country, password }
-          : { email, password };
+      if (mode === 'signup') {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: name.trim(),
+            email: cleanEmail,
+            phone: phone.trim(),
+            country: country.trim(),
+            password,
+            origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          ok?: boolean;
+          email?: string;
+          pendingToken?: string;
+          error?: string;
+        }>(res);
+        if (!res.ok) {
+          setError(data.error || `Unable to register account (HTTP ${res.status}).`);
+          return;
+        }
+        const registeredEmail = data.email || cleanEmail;
+        recordResendAttempt(registeredEmail);
+        setPassword('');
+        onClose();
+        onVerificationPending(registeredEmail, data.pendingToken || null);
+        return;
+      }
 
-      const res = await fetch(endpoint, {
+      const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+        }),
       });
-      const rawText = await res.text();
-      let data: {
+      const data = await parseJsonSafe<{
+        code?: string;
+        email?: string;
+        pendingToken?: string;
         token?: string;
         user?: AuthUserProfile;
         orders?: PlanOrder[];
         transactions?: TreasuryTx[];
+        supportTickets?: SupportTicket[];
         error?: string;
-      } = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = {};
-      }
-      if (!res.ok || !data.token || !data.user) {
-        setError(data.error || `Authentication failed (HTTP ${res.status}).`);
+      }>(res);
+
+      if (res.status === 403 && data.code === 'EMAIL_NOT_VERIFIED') {
+        setPassword('');
+        onClose();
+        onVerificationPending(data.email || cleanEmail, data.pendingToken || null);
         return;
       }
-      onAuthSuccess(data.token, data.user, data.orders || [], data.transactions || [], mode);
+
+      if (!res.ok || !data.token || !data.user) {
+        setError(data.error || `Sign in failed (HTTP ${res.status}).`);
+        return;
+      }
+
+      setPassword('');
+      onAuthSuccess(
+        data.token,
+        data.user,
+        data.orders || [],
+        data.transactions || [],
+        'login',
+        data.supportTickets || []
+      );
       onClose();
     } catch {
-      setError('Unable to reach server. Please check your connection and try again.');
+      setError('Network error while contacting CryptoHub authentication server.');
     } finally {
       setSubmitting(false);
     }
@@ -165,22 +252,15 @@ export function AuthModal({
           txHash: depositHash,
         }),
       });
-      const rawText = await res.text();
-      let data: { error?: string } = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = {};
-      }
+      const data = await parseJsonSafe<{ error?: string }>(res);
       if (!res.ok) {
         setDepositNotice(data.error || `Failed to submit deposit (HTTP ${res.status}).`);
         return;
       }
       setDepositHash('');
       setDepositNotice(
-        `${depositAsset} deposit submitted for Admin verification. Account balance updates once approved.`
+        `${depositAsset} deposit submitted. Manual verification takes up to 24 hours maximum.`
       );
-      // Refresh profile
       const meRes = await fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${userToken}` },
       });
@@ -190,6 +270,22 @@ export function AuthModal({
       }
     } catch {
       setDepositNotice('Unable to submit deposit.');
+    }
+  };
+
+  const handleWeb3Action = async () => {
+    setError(null);
+    setWalletBusy(true);
+    try {
+      if (connectedWallet) {
+        await onDisconnectWeb3();
+      } else {
+        await onConnectWeb3();
+      }
+    } catch (err) {
+      setError((err as Error)?.message || 'Unable to connect Web3 wallet.');
+    } finally {
+      setWalletBusy(false);
     }
   };
 
@@ -204,7 +300,7 @@ export function AuthModal({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             {user ? (
-              <CheckCircle2 className="w-5 h-5 text-[#0ECB81] shrink-0" />
+              <MailCheck className="w-5 h-5 text-[#0ECB81] shrink-0" />
             ) : (
               <UserPlus className="w-5 h-5 text-[#F0B90B] shrink-0" />
             )}
@@ -288,14 +384,14 @@ export function AuthModal({
 
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-[#848E9C] mb-1">
-                  Email Address
+                  Email Address (Email Verification Required)
                 </label>
                 <input
                   type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@company.com"
+                  placeholder="name@gmail.com / outlook.com / yahoo.com"
                   className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#F0B90B]"
                 />
               </div>
@@ -317,9 +413,10 @@ export function AuthModal({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-500 dark:text-[#848E9C] mb-1">
-                      Country / Region
+                      Country / Jurisdiction
                     </label>
                     <select
+                      required
                       value={country}
                       onChange={(e) => setCountry(e.target.value)}
                       className="w-full min-h-[44px] px-3 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#F0B90B]"
@@ -359,6 +456,15 @@ export function AuthModal({
                 </div>
               </div>
 
+              {mode === 'signup' && (
+                <div className="rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] px-3 py-2 text-[11px] text-slate-600 dark:text-[#848E9C] flex items-start gap-2">
+                  <MailCheck className="w-3.5 h-3.5 text-[#F0B90B] shrink-0 mt-0.5" />
+                  <span>
+                    A verification link will be sent automatically to your email. Email verification is required before dashboard access.
+                  </span>
+                </div>
+              )}
+
               {error && (
                 <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs font-medium text-rose-600 dark:text-[#F6465D]">
                   {error}
@@ -371,9 +477,11 @@ export function AuthModal({
                 className="w-full min-h-[44px] py-2.5 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-60 text-[#0B0E11] text-sm font-bold transition-colors cursor-pointer"
               >
                 {submitting
-                  ? 'Processing...'
+                  ? mode === 'signup'
+                    ? 'Creating Account & Sending Link...'
+                    : 'Verifying Credentials...'
                   : mode === 'signup'
-                  ? 'Register & Continue'
+                  ? 'Create Account & Send Verification Link'
                   : 'Sign In'}
               </button>
             </form>
@@ -426,7 +534,7 @@ export function AuthModal({
             <form onSubmit={handleDepositSubmit} className="space-y-3 pt-2 border-t border-slate-200 dark:border-[#2B3139]">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  Official Deposit Wallets (Admin Verified)
+                  Official Deposit Wallets (Up to 24h Max Approval)
                 </span>
                 <div className="grid grid-cols-2 gap-1 bg-slate-100 dark:bg-[#0B0E11] p-0.5 rounded-lg border border-slate-200 dark:border-[#2B3139]">
                   <button
@@ -568,11 +676,16 @@ export function AuthModal({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              onClick={onToggleWallet}
+              disabled={walletBusy}
+              onClick={handleWeb3Action}
               className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2B3139] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:border-[#F0B90B] cursor-pointer"
             >
-              <Wallet className="w-3.5 h-3.5 text-[#F0B90B]" />
-              {walletConnected ? 'Disconnect Web3 Wallet' : 'Connect Web3 Wallet'}
+              <Wallet className={`w-3.5 h-3.5 ${connectedWallet ? 'text-[#0ECB81]' : 'text-[#F0B90B]'}`} />
+              {walletBusy
+                ? 'Connecting...'
+                : connectedWallet
+                ? `Disconnect ${connectedWallet.address.slice(0, 6)}...${connectedWallet.address.slice(-4)}`
+                : 'Connect Web3 Wallet'}
             </button>
 
             <div className="flex items-center gap-2">

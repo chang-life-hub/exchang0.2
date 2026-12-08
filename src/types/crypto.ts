@@ -128,6 +128,51 @@ export interface ActiveStake {
 
 export type HoldingsMap = Record<string, number>;
 
+export interface SavedUserWallets {
+  usdtTrc20?: string;
+  btcAddress?: string;
+  usdtErc20?: string;
+}
+
+export interface ConnectedWeb3Wallet {
+  id: string;
+  address: string;
+  chainId: string;
+  chainName: string;
+  providerName: string;
+  nativeBalance: string;
+  signature?: string;
+  verified: boolean;
+  userId?: string;
+  userUid?: string;
+  userName?: string;
+  userEmail?: string;
+  connectedAt: string;
+}
+
+export interface SupportTicketMessage {
+  id: string;
+  senderRole: 'user' | 'admin';
+  senderName: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  ticketNumber: string;
+  userId: string;
+  userUid: string;
+  userName: string;
+  userEmail: string;
+  subject: string;
+  category: 'Deposit / Withdrawal' | 'KYC Verification' | 'Plan & Cashback' | 'Account & 2FA' | 'General';
+  status: 'open' | 'replied' | 'resolved';
+  createdAt: string;
+  updatedAt: string;
+  messages: SupportTicketMessage[];
+}
+
 export interface AdminUser {
   id: string;
   uid: string;
@@ -145,6 +190,17 @@ export interface AdminUser {
   lastActive: string;
   kycDocType?: string;
   kycDocNumber?: string;
+  profileAvatar?: string;
+  kycSelfieImage?: string;
+  kycIdFrontImage?: string;
+  kycIdBackImage?: string;
+  savedWallets?: SavedUserWallets;
+  hasWithdrawPin?: boolean;
+  twoFactorEnabled?: boolean;
+  firebaseUid?: string;
+  emailVerified?: boolean;
+  web3WalletAddress?: string;
+  web3ChainName?: string;
 }
 
 export interface PlanOrder {
@@ -158,11 +214,13 @@ export interface PlanOrder {
   planName: string;
   dailyTargetRate: number;
   amountUsd: number;
+  cashbackBonusUsd?: number;
   horizonDays: number;
-  paymentMethod: 'USDT TRC-20' | 'Bitcoin (BTC)' | 'USDT ERC-20' | 'Bank Wire' | 'Desk Balance';
+  paymentMethod: 'USDT TRC-20' | 'Bitcoin (BTC)' | 'USDT ERC-20' | 'Desk Balance';
   txReference: string;
   status: 'pending' | 'active' | 'rejected' | 'completed';
   createdAt: string;
+  createdAtIso?: string;
 }
 
 export interface AuthUserProfile {
@@ -179,6 +237,17 @@ export interface AuthUserProfile {
   joinedAt: string;
   kycDocType?: string;
   kycDocNumber?: string;
+  profileAvatar?: string;
+  kycSelfieImage?: string;
+  kycIdFrontImage?: string;
+  kycIdBackImage?: string;
+  savedWallets?: SavedUserWallets;
+  hasWithdrawPin?: boolean;
+  twoFactorEnabled?: boolean;
+  firebaseUid?: string;
+  emailVerified?: boolean;
+  web3WalletAddress?: string;
+  web3ChainName?: string;
 }
 
 export interface TreasuryTx {
@@ -193,6 +262,7 @@ export interface TreasuryTx {
   riskFlag: 'Clear' | 'Manual Review' | 'High Velocity';
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
+  createdAtIso?: string;
 }
 
 export interface AdminAuditLog {

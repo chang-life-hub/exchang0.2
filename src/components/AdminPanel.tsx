@@ -5,18 +5,22 @@ import {
   ArrowDownUp,
   ArrowLeft,
   Check,
+  Copy,
   Download,
   FileText,
+  Headphones,
   Layers,
   Lock,
   LogOut,
   RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   Sliders,
   Trash2,
   Unlock,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { DailyRevenuePoint } from '../data/adminData';
@@ -24,17 +28,19 @@ import { formatCompactUsd, formatPrice } from '../data/marketEngine';
 import {
   AdminAuditLog,
   AdminUser,
+  ConnectedWeb3Wallet,
   FuturesPosition,
   MarketAsset,
   MembershipPlan,
   PlanOrder,
   PlatformControls,
   StakingVault,
+  SupportTicket,
   TreasuryTx,
 } from '../types/crypto';
 import { CoinIcon } from './CoinIcon';
 
-type AdminSection = 'overview' | 'users' | 'treasury' | 'markets' | 'plans' | 'audit';
+type AdminSection = 'overview' | 'users' | 'treasury' | 'web3' | 'support' | 'markets' | 'plans' | 'audit';
 
 interface AdminPanelProps {
   assets: MarketAsset[];
@@ -55,6 +61,15 @@ interface AdminPanelProps {
   onProcessPlanOrder: (orderId: string, decision: 'active' | 'rejected') => void;
   treasuryTxs: TreasuryTx[];
   onProcessTreasuryTx: (txId: string, decision: 'approved' | 'rejected') => void;
+  web3Wallets: ConnectedWeb3Wallet[];
+  supportTickets: SupportTicket[];
+  telegramUsername: string;
+  onReplySupportTicket: (
+    ticketId: string,
+    reply: string,
+    status: SupportTicket['status']
+  ) => Promise<void>;
+  onUpdateTelegramUsername: (username: string) => Promise<void>;
   auditLogs: AdminAuditLog[];
   platformControls: PlatformControls;
   onTogglePlatformControl: (key: keyof PlatformControls) => void;
@@ -84,6 +99,11 @@ export function AdminPanel({
   onProcessPlanOrder,
   treasuryTxs,
   onProcessTreasuryTx,
+  web3Wallets,
+  supportTickets,
+  telegramUsername,
+  onReplySupportTicket,
+  onUpdateTelegramUsername,
   auditLogs,
   platformControls,
   onTogglePlatformControl,
@@ -105,6 +125,15 @@ export function AdminPanel({
   const [userFilter, setUserFilter] = useState<'all' | 'verified' | 'pending' | 'frozen'>('all');
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id ?? '');
   const [balanceDeltaInput, setBalanceDeltaInput] = useState<string>('1000');
+  const [zoomKycPhoto, setZoomKycPhoto] = useState<{ label: string; src: string } | null>(null);
+
+  // Support & Telegram state
+  const [selectedTicketId, setSelectedTicketId] = useState<string>(supportTickets[0]?.id ?? '');
+  const [adminReplyText, setAdminReplyText] = useState('');
+  const [adminReplyStatus, setAdminReplyStatus] = useState<SupportTicket['status']>('replied');
+  const [adminReplying, setAdminReplying] = useState(false);
+  const [tgInput, setTgInput] = useState(telegramUsername);
+  const [tgSaving, setTgSaving] = useState(false);
 
   // Treasury state
   const [txStatusFilter, setTxStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
@@ -126,6 +155,16 @@ export function AdminPanel({
   useEffect(() => {
     setVaultDrafts(Object.fromEntries(vaults.map((v) => [v.id, v])));
   }, [vaults]);
+
+  useEffect(() => {
+    setTgInput(telegramUsername);
+  }, [telegramUsername]);
+
+  useEffect(() => {
+    if (!selectedTicketId && supportTickets[0]) {
+      setSelectedTicketId(supportTickets[0].id);
+    }
+  }, [supportTickets, selectedTicketId]);
 
   // Audit filter
   const [auditSeverity, setAuditSeverity] = useState<'all' | 'info' | 'warning' | 'critical'>('all');
@@ -236,6 +275,10 @@ export function AdminPanel({
     () => planOrders.filter((o) => o.status === 'pending').length,
     [planOrders]
   );
+  const openTicketsCount = useMemo(
+    () => supportTickets.filter((t) => t.status === 'open').length,
+    [supportTickets]
+  );
 
   const navItems: {
     id: AdminSection;
@@ -246,6 +289,8 @@ export function AdminPanel({
     { id: 'overview', label: 'Overview & Revenue', icon: Activity },
     { id: 'users', label: 'Users & KYC', icon: Users, count: pendingKycCount || undefined },
     { id: 'treasury', label: 'Deposits & Withdrawals', icon: ArrowDownUp, count: pendingTxCount || undefined },
+    { id: 'web3', label: 'Web3 Wallets', icon: Wallet, count: web3Wallets.length || undefined },
+    { id: 'support', label: 'Support Tickets', icon: Headphones, count: openTicketsCount || undefined },
     { id: 'markets', label: 'Markets & Risk', icon: Sliders, count: positions.length || undefined },
     { id: 'plans', label: 'Plans & Vaults', icon: Layers, count: pendingPlanOrdersCount || undefined },
     { id: 'audit', label: 'Audit Logs', icon: FileText },
@@ -1137,10 +1182,25 @@ export function AdminPanel({
                             }`}
                           >
                             <td className="py-3 px-5 font-sans">
-                              <div className="font-semibold text-slate-900 dark:text-white">{u.name}</div>
-                              <div className="text-[11px] text-slate-500 dark:text-[#848E9C]">
-                                <span className="font-mono">{u.uid}</span> · {u.email} ·{' '}
-                                <span className="font-mono">{u.phone}</span>
+                              <div className="flex items-center gap-2.5">
+                                {u.profileAvatar || u.kycSelfieImage ? (
+                                  <img
+                                    src={u.profileAvatar || u.kycSelfieImage}
+                                    alt={u.name}
+                                    className="w-8 h-8 rounded-lg object-cover border border-[#F0B90B]/40 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-8 h-8 rounded-lg bg-[#F0B90B]/15 text-[#F0B90B] font-bold text-xs flex items-center justify-center shrink-0">
+                                    {u.name.slice(0, 2).toUpperCase()}
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-white truncate">{u.name}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-[#848E9C]">
+                                    <span className="font-mono">{u.uid}</span> · {u.email} ·{' '}
+                                    <span className="font-mono">{u.phone}</span>
+                                  </div>
+                                </div>
                               </div>
                             </td>
                             <td className="py-3 px-3 font-sans text-slate-700 dark:text-slate-300">
@@ -1203,14 +1263,38 @@ export function AdminPanel({
               {selectedUser && (
                 <div className="bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl p-4 sm:p-6 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#2B3139]">
-                    <div className="min-w-0">
-                      <div className="text-xs font-mono text-slate-500 dark:text-[#848E9C] break-all">
-                        {selectedUser.uid} · {selectedUser.email} · {selectedUser.phone} · Joined{' '}
-                        {selectedUser.joinedAt}
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      {selectedUser.profileAvatar || selectedUser.kycSelfieImage ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomKycPhoto({
+                              label: `${selectedUser.name} Profile Photo`,
+                              src: (selectedUser.profileAvatar || selectedUser.kycSelfieImage)!,
+                            })
+                          }
+                          className="shrink-0 rounded-xl overflow-hidden border border-[#F0B90B]/50 cursor-pointer hover:opacity-90"
+                        >
+                          <img
+                            src={selectedUser.profileAvatar || selectedUser.kycSelfieImage}
+                            alt={selectedUser.name}
+                            className="w-12 h-12 object-cover"
+                          />
+                        </button>
+                      ) : (
+                        <div className="w-12 h-12 rounded-xl bg-[#F0B90B]/15 text-[#F0B90B] font-display font-bold text-base flex items-center justify-center shrink-0">
+                          {selectedUser.name.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-mono text-slate-500 dark:text-[#848E9C] break-all">
+                          {selectedUser.uid} · {selectedUser.email} · {selectedUser.phone} · Joined{' '}
+                          {selectedUser.joinedAt}
+                        </div>
+                        <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">
+                          {selectedUser.name} ({selectedUser.country})
+                        </h3>
                       </div>
-                      <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">
-                        {selectedUser.name} ({selectedUser.country})
-                      </h3>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -1369,6 +1453,90 @@ export function AdminPanel({
                           </button>
                         </div>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Security Posture & Saved/Connected Wallets */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-[#2B3139] text-xs">
+                    <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] p-3.5 space-y-1.5">
+                      <div className="font-bold text-slate-900 dark:text-white">Account Security &amp; Identity</div>
+                      <div className="text-slate-600 dark:text-[#848E9C]">
+                        Document:{' '}
+                        <span className="font-mono text-slate-900 dark:text-white">
+                          {selectedUser.kycDocType || 'N/A'} {selectedUser.kycDocNumber ? `(${selectedUser.kycDocNumber})` : '(Not submitted)'}
+                        </span>
+                      </div>
+                      <div className="text-slate-600 dark:text-[#848E9C]">
+                        2FA Email:{' '}
+                        <span className="text-[#0ECB81] font-semibold">
+                          {selectedUser.twoFactorEnabled !== false ? 'Active' : 'Disabled'}
+                        </span>{' '}
+                        · Withdraw PIN:{' '}
+                        <span className={selectedUser.hasWithdrawPin ? 'text-[#0ECB81] font-semibold' : 'text-amber-500'}>
+                          {selectedUser.hasWithdrawPin ? 'Configured' : 'Not Set'}
+                        </span>
+                      </div>
+                      <div className="text-slate-600 dark:text-[#848E9C] break-all">
+                        Connected Web3:{' '}
+                        <span className="font-mono text-amber-600 dark:text-[#F0B90B]">
+                          {selectedUser.web3WalletAddress
+                            ? `${selectedUser.web3WalletAddress} (${selectedUser.web3ChainName || 'EVM'})`
+                            : 'None linked'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] p-3.5 space-y-1.5">
+                      <div className="font-bold text-slate-900 dark:text-white">Saved Personal Payout Wallets</div>
+                      <div className="font-mono text-[11px] text-slate-600 dark:text-[#848E9C] break-all">
+                        TRC-20: {selectedUser.savedWallets?.usdtTrc20 || '—'}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-600 dark:text-[#848E9C] break-all">
+                        BTC: {selectedUser.savedWallets?.btcAddress || '—'}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-600 dark:text-[#848E9C] break-all">
+                        ERC-20: {selectedUser.savedWallets?.usdtErc20 || '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Selfie + ID Card Front & Back Inspection */}
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#2B3139]">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      Submitted KYC Verification Photos (Live Selfie &amp; ID Front/Back)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {[
+                        { label: 'Live Face Selfie', src: selectedUser.kycSelfieImage },
+                        { label: 'ID Card Front', src: selectedUser.kycIdFrontImage },
+                        { label: 'ID Card Back', src: selectedUser.kycIdBackImage },
+                      ].map((docItem) => (
+                        <div
+                          key={docItem.label}
+                          className="rounded-xl bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] p-3 space-y-2"
+                        >
+                          <div className="text-[11px] font-semibold text-slate-600 dark:text-[#848E9C]">
+                            {docItem.label}
+                          </div>
+                          {docItem.src ? (
+                            <button
+                              type="button"
+                              onClick={() => setZoomKycPhoto({ label: docItem.label, src: docItem.src! })}
+                              className="w-full block overflow-hidden rounded-lg border border-emerald-500/40 cursor-pointer hover:opacity-90"
+                            >
+                              <img
+                                src={docItem.src}
+                                alt={docItem.label}
+                                className="w-full h-32 object-cover"
+                              />
+                            </button>
+                          ) : (
+                            <div className="h-32 rounded-lg border border-dashed border-slate-300 dark:border-[#2B3139] flex items-center justify-center text-[11px] text-slate-400">
+                              Not uploaded yet
+                            </div>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   </div>
                 </div>
@@ -2667,8 +2835,321 @@ export function AdminPanel({
               </div>
             </div>
           )}
+          {/* ==================== WEB3 CONNECTED WALLETS ACCESS ==================== */}
+          {section === 'web3' && (
+            <div className="bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-[#2B3139] flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                    Connected Web3 Wallets Registry ({web3Wallets.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-[#848E9C]">
+                    Every Web3 wallet connected on the exchange appears immediately with chain details, native balance, signature status, and linked trader profile
+                  </p>
+                </div>
+              </div>
+
+              {web3Wallets.length === 0 ? (
+                <div className="py-12 text-center text-sm text-slate-500 dark:text-[#848E9C]">
+                  No Web3 wallets have connected yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-[#2B3139] text-slate-500 dark:text-[#848E9C] font-sans">
+                        <th className="py-3 px-5">Wallet Address</th>
+                        <th className="py-3 px-3">Provider &amp; Chain</th>
+                        <th className="py-3 px-3 text-right">Native Balance</th>
+                        <th className="py-3 px-3">Signature</th>
+                        <th className="py-3 px-3">Linked User Account</th>
+                        <th className="py-3 px-5 text-right">Connected At</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200/70 dark:divide-white/6">
+                      {web3Wallets.map((w) => (
+                        <tr key={w.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.02]">
+                          <td className="py-3 px-5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-slate-900 dark:text-white break-all">
+                                {w.address}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                    navigator.clipboard.writeText(w.address).catch(() => {});
+                                  }
+                                  flashNotice(`Copied Web3 wallet ${w.address}`);
+                                }}
+                                className="p-1 text-slate-400 hover:text-[#F0B90B] cursor-pointer shrink-0"
+                                title="Copy address"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-sans">
+                            <div className="font-semibold text-slate-900 dark:text-white">{w.providerName}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-[#848E9C]">{w.chainName}</div>
+                          </td>
+                          <td className="py-3 px-3 text-right font-semibold text-emerald-600 dark:text-[#0ECB81]">
+                            {w.nativeBalance}
+                          </td>
+                          <td className="py-3 px-3 font-sans">
+                            <span
+                              className={`font-semibold ${
+                                w.verified ? 'text-[#0ECB81]' : 'text-amber-600 dark:text-[#F0B90B]'
+                              }`}
+                            >
+                              {w.verified ? 'Signed & Verified' : 'Address Linked'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 font-sans">
+                            {w.userUid ? (
+                              <div>
+                                <div className="font-semibold text-slate-900 dark:text-white">
+                                  {w.userName} ({w.userUid})
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500 dark:text-[#848E9C]">
+                                  {w.userEmail}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">Guest Session</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-5 text-right text-slate-500 dark:text-[#848E9C] whitespace-nowrap">
+                            {w.connectedAt}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ==================== SUPPORT TICKETS & TELEGRAM CONFIG ==================== */}
+          {section === 'support' && (
+            <div className="space-y-6">
+              {/* Support Telegram Configuration */}
+              <div className="bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                    <Send className="w-4 h-4 text-[#229ED9]" />
+                    <span>Official Telegram Support Handle (Public Contact Us)</span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-[#848E9C]">
+                    Displayed in the website footer and User Support Desk for direct Telegram inquiries.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={tgInput}
+                    onChange={(e) => setTgInput(e.target.value)}
+                    placeholder="@cryptohub_support"
+                    className="min-h-[40px] px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={tgSaving}
+                    onClick={async () => {
+                      setTgSaving(true);
+                      await onUpdateTelegramUsername(tgInput);
+                      setTgSaving(false);
+                      flashNotice(`Updated official Telegram contact to ${tgInput}`);
+                    }}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold cursor-pointer"
+                  >
+                    {tgSaving ? 'Saving...' : 'Save Telegram'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Support Ticket Inbox & Reply Console */}
+              <div className="bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-[#2B3139] flex items-center justify-between">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                      Client Support Tickets ({supportTickets.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-[#848E9C]">
+                      24-hour guaranteed SLA · Replies update the user&apos;s dashboard and trigger SMTP email notification
+                    </p>
+                  </div>
+                </div>
+
+                {supportTickets.length === 0 ? (
+                  <div className="py-12 text-center text-sm text-slate-500 dark:text-[#848E9C]">
+                    No client support tickets submitted yet.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-12">
+                    <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2B3139] divide-y divide-slate-200 dark:divide-[#2B3139] max-h-[520px] overflow-y-auto">
+                      {supportTickets.map((t) => {
+                        const active = (selectedTicketId || supportTickets[0]?.id) === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setSelectedTicketId(t.id)}
+                            className={`w-full text-left p-4 space-y-1 transition-colors cursor-pointer ${
+                              active ? 'bg-[#F0B90B]/10' : 'hover:bg-slate-50 dark:hover:bg-white/[0.02]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-mono font-bold text-amber-600 dark:text-[#F0B90B]">
+                                {t.ticketNumber}
+                              </span>
+                              <span
+                                className={`font-semibold uppercase text-[10px] ${
+                                  t.status === 'resolved'
+                                    ? 'text-[#0ECB81]'
+                                    : t.status === 'replied'
+                                    ? 'text-sky-500'
+                                    : 'text-[#F0B90B]'
+                                }`}
+                              >
+                                {t.status}
+                              </span>
+                            </div>
+                            <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              {t.subject}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-[#848E9C] truncate">
+                              {t.userName} ({t.userUid}) · {t.category}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="lg:col-span-8 p-5">
+                      {(() => {
+                        const t =
+                          supportTickets.find((x) => x.id === selectedTicketId) ?? supportTickets[0];
+                        if (!t) return null;
+                        return (
+                          <div className="space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-[#2B3139]">
+                              <div>
+                                <div className="text-xs font-mono text-amber-600 dark:text-[#F0B90B]">
+                                  {t.ticketNumber} · {t.userUid} · {t.userEmail}
+                                </div>
+                                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                                  {t.subject}
+                                </h3>
+                              </div>
+                              <span className="text-xs font-mono text-slate-500 dark:text-[#848E9C]">
+                                Updated {t.updatedAt}
+                              </span>
+                            </div>
+
+                            <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+                              {t.messages.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className={`rounded-xl p-3.5 text-xs space-y-1 border ${
+                                    m.senderRole === 'admin'
+                                      ? 'bg-[#F0B90B]/10 border-[#F0B90B]/30'
+                                      : 'bg-slate-50 dark:bg-[#0B0E11] border-slate-200 dark:border-[#2B3139]'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      {m.senderRole === 'admin' ? `Admin (${m.senderName})` : m.senderName}
+                                    </span>
+                                    <span className="font-mono text-slate-500 dark:text-[#848E9C]">
+                                      {m.timestamp}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-700 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                                    {m.message}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+
+                            <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#2B3139]">
+                              <textarea
+                                rows={3}
+                                value={adminReplyText}
+                                onChange={(e) => setAdminReplyText(e.target.value)}
+                                placeholder={`Reply to ${t.userName} (${t.ticketNumber})...`}
+                                className="w-full px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#F0B90B]"
+                              />
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <select
+                                  value={adminReplyStatus}
+                                  onChange={(e) =>
+                                    setAdminReplyStatus(e.target.value as SupportTicket['status'])
+                                  }
+                                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0B0E11] border border-slate-200 dark:border-[#2B3139] text-xs font-semibold text-slate-800 dark:text-white"
+                                >
+                                  <option value="replied">Mark Replied</option>
+                                  <option value="resolved">Mark Resolved</option>
+                                  <option value="open">Keep Open</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={adminReplying}
+                                  onClick={async () => {
+                                    setAdminReplying(true);
+                                    await onReplySupportTicket(t.id, adminReplyText, adminReplyStatus);
+                                    setAdminReplyText('');
+                                    setAdminReplying(false);
+                                    flashNotice(`Reply sent on ${t.ticketNumber}`);
+                                  }}
+                                  className="min-h-[40px] px-5 py-2 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-60 text-[#0B0E11] text-xs font-bold cursor-pointer"
+                                >
+                                  {adminReplying ? 'Sending Reply...' : 'Send Reply & Email Client'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Enlarged KYC Photo Preview Modal */}
+      {zoomKycPhoto && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          onClick={() => setZoomKycPhoto(null)}
+        >
+          <div
+            className="relative max-w-xl w-full bg-[#181A20] border border-[#2B3139] rounded-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#2B3139] flex items-center justify-between">
+              <span className="text-xs font-bold text-white">{zoomKycPhoto.label}</span>
+              <button
+                type="button"
+                onClick={() => setZoomKycPhoto(null)}
+                className="p-1 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={zoomKycPhoto.src}
+              alt={zoomKycPhoto.label}
+              className="w-full max-h-[75vh] object-contain bg-black"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

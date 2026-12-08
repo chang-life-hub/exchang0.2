@@ -504,7 +504,33 @@ export function formatCompactUsd(value: number): string {
 
 export async function fetchLiveSpotMarkets(
   currentAssets: MarketAsset[]
-): Promise<MarketAsset[] | null> {
+): Promise<{ assets: MarketAsset[]; source: string; updatedAt: string } | null> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch('/api/markets/live', {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    clearTimeout(timeout);
+    if (res.ok) {
+      const payload = (await res.json()) as {
+        assets?: MarketAsset[];
+        source?: string;
+        updatedAt?: string;
+      };
+      if (Array.isArray(payload.assets) && payload.assets.length > 0) {
+        return {
+          assets: payload.assets,
+          source: payload.source || 'coinmarketcap',
+          updatedAt: payload.updatedAt || new Date().toISOString(),
+        };
+      }
+    }
+  } catch {
+    // Fall back to direct CoinGecko fetch if backend unreachable
+  }
+
   try {
     const ids = currentAssets.map((a) => a.id).join(',');
     const controller = new AbortController();
@@ -531,7 +557,7 @@ export async function fetchLiveSpotMarkets(
     if (!Array.isArray(data) || data.length === 0) return null;
 
     const map = new Map(data.map((d) => [d.id, d]));
-    return currentAssets.map((asset) => {
+    const updatedAssets = currentAssets.map((asset) => {
       const live = map.get(asset.id);
       if (!live || !live.current_price) return asset;
       const rawSpark = live.sparkline_in_7d?.price;
@@ -553,6 +579,11 @@ export async function fetchLiveSpotMarkets(
         sparkline,
       };
     });
+    return {
+      assets: updatedAssets,
+      source: 'coingecko',
+      updatedAt: new Date().toISOString(),
+    };
   } catch {
     return null;
   }
