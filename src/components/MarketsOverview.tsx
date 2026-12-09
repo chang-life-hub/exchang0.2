@@ -539,49 +539,131 @@ export function MarketsOverview({
         </div>
       </section>
 
-      {/* Institutional Custody & Architecture Editorial Split */}
-      <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[290px] flex flex-col justify-end">
-          <ResilientImage
-            src="/src/assets/images/custody_vault_hardware_1796343261159.jpg"
-            alt="Hardware security module custody vault"
-            className="absolute inset-0 w-full h-full object-cover"
-            fallbackTitle="Multi-Signature Hardware Custody"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
-          <div className="relative p-7 space-y-2">
-            <div className="text-xs font-medium text-slate-300">
-              01. Hardware Security Custody · Cold Storage Architecture
-            </div>
-            <h3 className="font-display text-xl font-bold text-white">
-              Segregated HSM vaults with real-time reserve attestations
-            </h3>
-            <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
-              96% of user assets remain offline across geographically distributed hardware security
-              modules with deterministic cryptographic proof of solvency.
+      {/* Institutional Investing, Custody & Infrastructure Showcase */}
+      <section className="space-y-5 pt-2">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
+              Institutional Custody & Wealth Architecture
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-[#848E9C] mt-1">
+              Built for long-horizon capital allocation, segregated hardware custody, and low-latency execution.
             </p>
           </div>
+          <button
+            type="button"
+            onClick={onGoToPlans}
+            className="self-start sm:self-auto text-xs font-semibold text-amber-600 dark:text-[#F0B90B] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Explore Investment Plans
+          </button>
         </div>
 
-        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[290px] flex flex-col justify-end">
-          <ResilientImage
-            src="/src/assets/images/institutional_desk_architecture_1796343261416.jpg"
-            alt="Institutional quantitative trading workspace"
-            className="absolute inset-0 w-full h-full object-cover"
-            fallbackTitle="Low-Latency Matching Engine"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
-          <div className="relative p-7 space-y-2">
-            <div className="text-xs font-medium text-slate-300">
-              02. Execution Engine · Portfolio Margining
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[300px] flex flex-col justify-end">
+            <ResilientImage
+              src="/src/assets/images/wealth_boardroom_investment_1796775428922.jpg"
+              alt="Private wealth management and digital asset investment boardroom"
+              className="absolute inset-0 w-full h-full object-cover"
+              fallbackTitle="Managed Capital & Structured Yield"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/50 to-black/15" />
+            <div className="relative p-6 sm:p-7 space-y-2.5">
+              <div className="text-xs font-medium text-slate-300">
+                01. Managed Capital Desk · Structured Allocation
+              </div>
+              <h3 className="font-display text-xl font-bold text-white">
+                Structured wealth plans built for disciplined daily yield
+              </h3>
+              <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
+                Deploy capital across Starter, Business, and Elite investment horizons with transparent
+                daily target rates, flexible lock terms, and scheduled settlement.
+              </p>
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={onGoToPlans}
+                  className="px-4 py-2 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  View Investment Plans
+                </button>
+              </div>
             </div>
-            <h3 className="font-display text-xl font-bold text-white">
-              Cross-collateral perpetual routing built for active desks
-            </h3>
-            <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
-              Offset spot holdings against perpetual futures exposure, track unrealized PnL tick by
-              tick, and manage liquidation risk with transparent margin formulas.
-            </p>
+          </div>
+
+          <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[300px] flex flex-col justify-end">
+            <ResilientImage
+              src="/src/assets/images/quantitative_portfolio_terminal_1796775429867.jpg"
+              alt="Institutional portfolio analytics and capital curve workstation"
+              className="absolute inset-0 w-full h-full object-cover"
+              fallbackTitle="Quantitative Portfolio Analytics"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/50 to-black/15" />
+            <div className="relative p-6 sm:p-7 space-y-2.5">
+              <div className="text-xs font-medium text-slate-300">
+                02. Quantitative Analytics · Capital Projection
+              </div>
+              <h3 className="font-display text-xl font-bold text-white">
+                Real-time portfolio telemetry and multi-timeframe charts
+              </h3>
+              <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
+                Benchmark perpetual funding spreads, evaluate 24h orderbook depth, and monitor cumulative
+                portfolio performance from a single analytical terminal.
+              </p>
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={onGoToCharts}
+                  className="px-4 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/25 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Open Analytics Terminal
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[290px] flex flex-col justify-end">
+            <ResilientImage
+              src="/src/assets/images/custody_vault_hardware_1796343261159.jpg"
+              alt="Hardware security module custody vault"
+              className="absolute inset-0 w-full h-full object-cover"
+              fallbackTitle="Multi-Signature Hardware Custody"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+            <div className="relative p-6 sm:p-7 space-y-2">
+              <div className="text-xs font-medium text-slate-300">
+                03. Hardware Security Custody · Cold Storage Vaults
+              </div>
+              <h3 className="font-display text-xl font-bold text-white">
+                Segregated HSM vaults with real-time reserve attestations
+              </h3>
+              <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
+                96% of user assets remain offline across geographically distributed hardware security
+                modules with deterministic cryptographic proof of solvency.
+              </p>
+            </div>
+          </div>
+
+          <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[290px] flex flex-col justify-end">
+            <ResilientImage
+              src="/src/assets/images/treasury_reserve_datacenter_1796775430233.jpg"
+              alt="Institutional cryptographic reserve infrastructure corridor"
+              className="absolute inset-0 w-full h-full object-cover"
+              fallbackTitle="Cryptographic Reserve Infrastructure"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+            <div className="relative p-6 sm:p-7 space-y-2">
+              <div className="text-xs font-medium text-slate-300">
+                04. Treasury Infrastructure · Reserve Settlement
+              </div>
+              <h3 className="font-display text-xl font-bold text-white">
+                Redundant reserve architecture built for institutional scale
+              </h3>
+              <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
+                Dedicated server corridors coordinate cross-collateral perpetual execution, automated
+                treasury sweeps, and multi-signature withdrawal verification.
+              </p>
+            </div>
           </div>
         </div>
       </section>

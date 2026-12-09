@@ -94,19 +94,20 @@ function getFirebaseVerifierAuth() {
     : initAdminApp(projectId ? { projectId } : undefined);
   return getFirebaseAdminAuth(app);
 }
+const SESSION_SEED =
+  process.env.VERCEL_PROJECT_ID ||
+  process.env.ADMIN_PASSCODE ||
+  process.env.ADMIN_PASSWORD ||
+  process.env.exchang_ADMIN_PASSWORD ||
+  process.env.MONGODB_URI ||
+  process.env.SMTP_PASS ||
+  process.env.VERCEL_PROJECT_PRODUCTION_URL;
+
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
   process.env.exchang_SESSION_SECRET ||
-  (process.env.VERCEL_PROJECT_ID || process.env.ADMIN_PASSCODE || process.env.exchang_ADMIN_PASSWORD
-    ? crypto
-        .createHash('sha256')
-        .update(
-          process.env.VERCEL_PROJECT_ID ||
-            process.env.ADMIN_PASSCODE ||
-            process.env.exchang_ADMIN_PASSWORD ||
-            RUNTIME_EPHEMERAL_SECRET
-        )
-        .digest('hex')
+  (SESSION_SEED
+    ? crypto.createHash('sha256').update(`cryptohub-session:${SESSION_SEED}`).digest('hex')
     : RUNTIME_EPHEMERAL_SECRET);
 
 function getConfiguredAdminEnv() {

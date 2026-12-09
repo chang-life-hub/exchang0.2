@@ -214,7 +214,7 @@ export function AdminLoginPage({ onSuccess, onBackToExchange }: AdminLoginPagePr
                     id="admin-password"
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={isLoginMode ? 1 : 8}
                     autoComplete={isLoginMode ? 'current-password' : 'new-password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

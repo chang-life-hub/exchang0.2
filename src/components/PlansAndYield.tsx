@@ -11,6 +11,7 @@ import {
   StakingVault,
 } from '../types/crypto';
 import { CoinIcon } from './CoinIcon';
+import { ResilientImage } from './ResilientImage';
 
 interface PlansAndYieldProps {
   activePlanId: MembershipPlan['id'];
@@ -221,19 +222,77 @@ export function PlansAndYield({
 
   return (
     <div className="space-y-10 sm:space-y-14 pb-12 sm:pb-16 pt-2 sm:pt-4">
+      {/* Institutional Wealth & Investing Hero Split */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-7 items-stretch">
+        <div className="lg:col-span-7 bg-white dark:bg-[#181A20] border border-slate-200 dark:border-[#2B3139] rounded-2xl p-5 sm:p-8 flex flex-col justify-between">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-slate-500 dark:text-[#848E9C]">
+              <span>Managed Digital Wealth</span>
+              <span aria-hidden="true">·</span>
+              <span>Structured Yield Horizons</span>
+              <span aria-hidden="true">·</span>
+              <span>20% Bonus at $10,000+</span>
+            </div>
+            <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight leading-[1.15] text-slate-900 dark:text-white text-balance">
+              Institutional portfolio allocation designed for steady capital growth.
+            </h1>
+            <p className="text-sm sm:text-base text-slate-600 dark:text-[#848E9C] leading-relaxed max-w-2xl">
+              Select a structured allocation tier aligned with your capital window and term horizon.
+              Investments of $10,000+ qualify for an automatic 20% cashback bonus ($2,000+ free).
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 sm:gap-5 pt-6 mt-6 border-t border-slate-200 dark:border-[#2B3139] text-xs">
+            <div>
+              <div className="text-slate-500 dark:text-[#848E9C]">Available USDT</div>
+              <div className="mt-1 font-mono font-bold text-sm sm:text-base text-slate-900 dark:text-white tabular-nums">
+                {formatPrice(holdings['USDT'] ?? 0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 dark:text-[#848E9C]">Target Rates</div>
+              <div className="mt-1 font-mono font-bold text-sm sm:text-base text-emerald-600 dark:text-[#0ECB81] tabular-nums">
+                Up to 3.5% / day
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 dark:text-[#848E9C]">Custody Standard</div>
+              <div className="mt-1 font-mono font-bold text-sm sm:text-base text-slate-900 dark:text-white">
+                Multi-Sig HSM
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 relative rounded-2xl overflow-hidden border border-slate-200 dark:border-[#2B3139] bg-slate-900 min-h-[250px] flex flex-col justify-end">
+          <ResilientImage
+            src="/src/assets/images/private_client_wealth_lounge_1796775429753.jpg"
+            alt="CryptoHub private client wealth advisory lounge"
+            className="absolute inset-0 w-full h-full object-cover"
+            fallbackTitle="Private Client Wealth Desk"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
+          <div className="relative p-6 space-y-1.5">
+            <div className="text-xs font-medium text-slate-300">
+              Private Client Desk · Dedicated Allocation Support
+            </div>
+            <h2 className="font-display text-lg font-bold text-white">
+              Transparent capital deployment from $100 to institutional tiers
+            </h2>
+          </div>
+        </div>
+      </section>
+
       {/* Portfolio Allocation Plans */}
       <section className="space-y-6 sm:space-y-8">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-3 sm:gap-4">
           <div>
-            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Portfolio Allocation Plans
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-              Select a structured allocation tier aligned with your capital window and term horizon. Investments of $10,000+ qualify for an automatic 20% cashback bonus ($2,000+ free).
+            <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Select Your Investment Tier
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+              Compare allocation ranges, term horizons, and fee tiers before locking capital.
             </p>
-          </div>
-          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-            Available USDT: {formatPrice(holdings['USDT'] ?? 0)}
           </div>
         </div>
 
@@ -811,6 +870,51 @@ export function PlansAndYield({
               </div>
             );
           })}
+        </div>
+      </section>
+
+      {/* Institutional Execution & Advisory Showcase */}
+      <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[260px] flex flex-col justify-end">
+          <ResilientImage
+            src="/src/assets/images/institutional_desk_architecture_1796343261416.jpg"
+            alt="Institutional quantitative execution desk overlooking financial district"
+            className="absolute inset-0 w-full h-full object-cover"
+            fallbackTitle="Institutional Trading Desk"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+          <div className="relative p-6 space-y-1.5">
+            <div className="text-xs font-medium text-slate-300">
+              01. Quantitative Strategy Desk · Active Rebalancing
+            </div>
+            <h3 className="font-display text-lg font-bold text-white">
+              Market-neutral liquidity provisioning across major pairs
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              Plan capital is routed across vetted perpetual funding spreads and spot liquidity pools with continuous risk caps.
+            </p>
+          </div>
+        </div>
+
+        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-white/8 bg-slate-900 min-h-[260px] flex flex-col justify-end">
+          <ResilientImage
+            src="/src/assets/images/quantitative_portfolio_terminal_1796775429867.jpg"
+            alt="Portfolio manager reviewing structured yield curves"
+            className="absolute inset-0 w-full h-full object-cover"
+            fallbackTitle="Transparent Yield Reporting"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
+          <div className="relative p-6 space-y-1.5">
+            <div className="text-xs font-medium text-slate-300">
+              02. Verifiable Reporting · Direct Treasury Payouts
+            </div>
+            <h3 className="font-display text-lg font-bold text-white">
+              Real-time plan tracking inside your Account Dashboard
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              Monitor every verified blockchain deposit, active plan maturity countdown, and withdrawal settlement with full audit records.
+            </p>
+          </div>
         </div>
       </section>
     </div>
